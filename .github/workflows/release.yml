@@ -115,6 +115,17 @@ jobs:
           - os: macos-14
             tag: sonoma
     steps:
+      # Without TAP_GITHUB_TOKEN the publish job did not bump the tap formula, so
+      # building bottles here would pack the previous release - fail clearly instead.
+      - name: Check TAP_GITHUB_TOKEN is set
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+        run: |
+          if [ -z "${TAP_TOKEN}" ]; then
+            echo "::error::TAP_GITHUB_TOKEN secret is not set - bottles need the bumped tap formula."
+            exit 1
+          fi
+
       # Installs the freshly bumped tap formula from its release asset and packs it
       # into a Homebrew bottle (JSON + tarball) to be pushed to GitHub Packages.
       - name: Install as a bottle
