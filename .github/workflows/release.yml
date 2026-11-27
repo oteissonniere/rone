@@ -1,6 +1,10 @@
 # Publishes a GitHub Release with prebuilt binaries when a v* tag is pushed.
 #
 # The tag must match the version in Cargo.toml (v0.1.2 -> version = "0.1.2").
+#
+# Requires a TAP_GITHUB_TOKEN repo secret: a classic PAT of oteissonniere with
+# repository access to homebrew-rone (Contents API) and read:packages, so that
+# bottles can be pushed to ghcr.io/oteissonniere/rone.
 name: Release
 
 on:
@@ -64,7 +68,7 @@ jobs:
 
       - name: Check tag matches Cargo.toml version
         run: |
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
           if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
             echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${version}"
             exit 1
@@ -74,48 +78,106 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
           gh release create "v${version}" \
             --title "Rone v${version}" \
             --notes-file CHANGELOG.md \
             dist/*/*.tar.gz*
 
-      # Bumps the homebrew-rone tap formula (version + macOS sha256) so that
+      # Bumps the homebrew-rone tap formula (without bottles yet) so that
       # `brew install oteissonniere/rone/rone` always tracks the latest release.
-      # Requires a TAP_GITHUB_TOKEN repo secret: a fine-grained PAT with Contents
-      # read/write access to oteissonniere/homebrew-rone. Skipped (with a warning)
-      # when the secret is not set.
+      # Skipped (with a warning) when TAP_GITHUB_TOKEN is not set.
       - name: Update homebrew tap formula
         env:
           TAP_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"
-          if [ -z "$TAP_TOKEN" ]; then
+          if [ -z "${TAP_TOKEN}" ]; then
             echo "::warning::TAP_GITHUB_TOKEN secret is not set - skipping the homebrew tap bump."
             exit 0
           fi
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
           arm_sha="$(awk '{print $1}' "dist/rone-v${version}-aarch64-apple-darwin.tar.gz.sha256")"
           x86_sha="$(awk '{print $1}' "dist/rone-v${version}-x86_64-apple-darwin.tar.gz.sha256")"
-          formula="$(sed -e "s/__VERSION__/${version}/" \
-            -e "s/__SHA256_ARM__/${arm_sha}/" \
-            -e "s/__SHA256_X86__/${x86_sha}/" homebrew/rone.rb.tpl)"
-          existing_sha="$(curl -sfH "Authorization: Bearer $TAP_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            https://api.github.com/repos/oteissonniere/homebrew-rone/contents/Formula%2Frone.rb \
-            | python3 -c 'import sys, json; print(json.load(sys.stdin)["sha"])')"
-          content_b64="$(printf '%s' "$formula" | base64 | tr -d '\n')"
-          VERSION="$version" CONTENT_B64="$content_b64" EXISTING_SHA="$existing_sha" python3 - > payload.json <<'PY'
-          import json, os
-          print(json.dumps({
-              "message": f"Bump rone formula to v{os.environ['VERSION']}",
-              "content": os.environ["CONTENT_B64"],
-              "sha": os.environ["EXISTING_SHA"],
-          }))
-          PY
-          curl -sf -X PUT \
-            -H "Authorization: Bearer $TAP_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            -d @payload.json \
-            https://api.github.com/repos/oteissonniere/homebrew-rone/contents/Formula%2Frone.rb
-          echo "homebrew tap formula updated to v${version}"
+          python3 scripts/render_formula.py "${version}" "${arm_sha}" "${x86_sha}" > tap-formula.rb
+          bash scripts/update_tap.sh tap-formula.rb "Bump rone formula to v${version}"
+
+  bottles-build:
+    name: Build bottle ${{ matrix.tag }}
+    needs: publish
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            tag: arm64_tahoe
+          - os: macos-14
+            tag: sonoma
+    steps:
+      # Installs the freshly bumped tap formula from its release asset and packs it
+      # into a Homebrew bottle (JSON + tarball) to be pushed to GitHub Packages.
+      - name: Install as a bottle
+        run: |
+          brew untap oteissonniere/rone 2>/dev/null || true
+          brew tap oteissonniere/rone
+          brew uninstall --force oteissonniere/rone/rone 2>/dev/null || true
+          brew install --build-bottle oteissonniere/rone/rone
+          mkdir bottle
+          cd bottle
+          brew bottle oteissonniere/rone/rone --json --root-url="https://ghcr.io/v2/oteissonniere/rone"
+
+      - name: Upload bottle artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bottle-${{ matrix.tag }}
+          path: bottle/
+
+  bottles-upload:
+    needs: [publish, bottles-build]
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/homebrew/brew:main
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download ARM bottle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: bottle-arm64_tahoe
+          path: bottles/arm
+
+      - name: Download x86 bottle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: bottle-sonoma
+          path: bottles/x86
+
+      # Pushes both bottles as one OCI image (tags <version>-<rebuild>) on GitHub
+      # Packages; this is what `brew` downloads instead of compiling locally. The
+      # brew container ships skopeo, which GitHubPackages.upload_bottles requires.
+      - name: Push bottles to GitHub Packages
+        env:
+          HOMEBREW_GITHUB_PACKAGES_USER: oteissonniere
+          HOMEBREW_GITHUB_PACKAGES_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+        run: |
+          cd bottles
+          brew ruby ../scripts/upload_bottles.rb
+
+      # Rewrites the tap formula with the bottle block so `brew install` finds the
+      # prebuilt images just pushed above.
+      - name: Add bottle shas to the tap formula
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+          arm_sha="$(curl -sfL "https://github.com/oteissonniere/rone/releases/download/v${version}/rone-v${version}-aarch64-apple-darwin.tar.gz.sha256" | awk '{print $1}')"
+          x86_sha="$(curl -sfL "https://github.com/oteissonniere/rone/releases/download/v${version}/rone-v${version}-x86_64-apple-darwin.tar.gz.sha256" | awk '{print $1}')"
+          python3 scripts/render_formula.py "${version}" "${arm_sha}" "${x86_sha}" bottles/arm/*.bottle.json bottles/x86/*.bottle.json > tap-formula.rb
+          bash scripts/update_tap.sh tap-formula.rb "Add bottles to the rone v${version} formula"
+
+      - name: Lint the tap formula
+        run: |
+          git clone --depth 1 https://github.com/oteissonniere/homebrew-rone tap-checkout
+          brew style tap-checkout/Formula/rone.rb

@@ -1,3 +1,7 @@
+# typed: strict
+# frozen_string_literal: true
+
+# Makes System One decision models pleasant to use from the command-line.
 class Rone < Formula
   desc "Makes System One decision models pleasant to use from the command-line"
   homepage "https://github.com/oteissonniere/rone"
@@ -12,6 +16,7 @@ class Rone < Formula
     sha256 "__SHA256_X86__"
   end
 
+__BOTTLE_BLOCK__
   def install
     bin.install "rone"
     bin.install "presets"
