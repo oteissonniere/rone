@@ -20,6 +20,7 @@ use rone::{
 };
 
 mod mcp;
+mod serve;
 
 /// Rone: makes System One decision models pleasant to use from the command line.
 #[derive(Parser)]
@@ -192,6 +193,21 @@ enum Command {
     /// Upgrade rone itself: re-runs the installer script when rone was
     /// installed with it, or points to `brew upgrade` for a Homebrew install.
     Upgrade,
+
+    /// Start the embedded web server (profiles, presets, test lab).
+    Serve {
+        /// Address to bind (default 127.0.0.1)
+        #[arg(long)]
+        host: Option<String>,
+
+        /// TCP port to listen on (default 8123)
+        #[arg(long)]
+        port: Option<u16>,
+
+        /// Bearer token required when binding a non-loopback address
+        #[arg(long, value_name = "TOKEN", env = "RONE_SERVE_TOKEN")]
+        token: Option<String>,
+    },
 }
 
 /// The one-liner that installs or upgrades rone from the GitHub releases.
@@ -297,6 +313,8 @@ async fn main() -> Result<()> {
         !cli.no_color && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
     );
     match cli.command {
+        Command::Serve { host, port, token } => serve::serve(host, port, token).await?,
+
         Command::Ask {
             preset,
             text,
