@@ -12,7 +12,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::color::ColorMode;
 
@@ -30,7 +30,7 @@ fn default_model() -> String {
 }
 
 /// A server/model profile: where to send requests and with what model.
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Profile {
     #[serde(default = "default_base_url")]
     pub base_url: String,
@@ -61,7 +61,7 @@ impl Default for Profile {
 }
 
 /// The rone config file: named profiles plus an optional default profile.
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
 pub struct Config {
     /// Name of the profile to use when `--profile` is not given.
     #[serde(default)]
