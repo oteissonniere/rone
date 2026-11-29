@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use color::ColorMode;
@@ -37,12 +37,12 @@ pub mod config;
 pub mod mock;
 
 /// A preset file: `presets/<name>.toml`.
-#[derive(Deserialize, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, PartialEq)]
 pub struct Preset {
     pub questions: BTreeMap<String, QuestionDef>,
 }
 
-#[derive(Deserialize, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, PartialEq)]
 pub struct QuestionDef {
     #[serde(rename = "type")]
     pub kind: QuestionType,
@@ -55,7 +55,7 @@ pub struct QuestionDef {
     pub criteria: BTreeMap<String, String>,
 }
 
-#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum QuestionType {
     Choice,
@@ -146,6 +146,12 @@ pub fn is_latest_release_tag(current_version: &str, latest_tag: &str) -> bool {
 /// Load a preset from `<dir>/<name>.toml`, the first file found in the
 /// preset search chain ([`preset_dirs`]).
 pub fn load_preset(name: &str) -> Result<Preset> {
+    Ok(load_preset_with_source(name)?.0)
+}
+
+/// Load a preset and its raw TOML source, from `<dir>/<name>.toml`, the
+/// first file found in the preset search chain ([`preset_dirs`]).
+pub fn load_preset_with_source(name: &str) -> Result<(Preset, String)> {
     let dirs = preset_dirs();
     let path = dirs
         .iter()
@@ -167,7 +173,7 @@ pub fn load_preset(name: &str) -> Result<Preset> {
         .with_context(|| format!("failed to read preset file {}", path.display()))?;
     let preset =
         parse_preset(&content).with_context(|| format!("in preset file {}", path.display()))?;
-    Ok(preset)
+    Ok((preset, content))
 }
 
 /// Load several presets and merge their question sets into one preset:

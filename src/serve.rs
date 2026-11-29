@@ -3,6 +3,9 @@
 //! Serves one self-contained console page and a small JSON API:
 //! - `GET /` — dashboard (vanilla HTML/JS, embedded in this file)
 //! - `GET /api/state` — rone version, configured profiles, available presets
+//! - `GET /api/profiles` — configured profiles (startup snapshot)
+//! - `GET /api/presets` — preset names (startup snapshot)
+//! - `GET /api/presets/{name}` — live preset with its raw TOML source
 //!
 //! Guards: binding a non-loopback address requires a token (`--token` or the
 //! `RONE_SERVE_TOKEN` environment variable); every `/api/*` route then checks
@@ -13,7 +16,7 @@ use std::net::SocketAddr;
 
 use axum::{
     Router,
-    extract::State,
+    extract::{Path, State},
     http::{StatusCode, request::Parts},
     response::{Html, IntoResponse, Json},
     routing::get,
@@ -23,7 +26,7 @@ use serde_json::{Value, json};
 use anyhow::{Context, Result, bail};
 
 use rone::config::{Config, Profile, load_config};
-use rone::list_presets;
+use rone::{list_presets, load_preset_with_source};
 
 /// Shared state of the embedded server.
 #[derive(Clone)]
@@ -242,7 +245,10 @@ pub async fn serve(host: Option<String>, port: Option<u16>, token: Option<String
 
     let router = Router::new()
         .route("/", get(index))
-        .route("/api/state", get(api_state));
+        .route("/api/state", get(api_state))
+        .route("/api/profiles", get(api_profiles))
+        .route("/api/presets", get(api_presets))
+        .route("/api/presets/{name}", get(api_preset));
 
     axum::serve(listener, router.with_state(app)).await?;
     Ok(())
@@ -258,9 +264,55 @@ async fn api_state(State(app): State<AppState>, _auth: BearerAuth) -> Json<Value
     Json(app.state.clone())
 }
 
+/// `GET /api/profiles`: the profiles from the startup snapshot.
+async fn api_profiles(State(app): State<AppState>, _auth: BearerAuth) -> Json<Value> {
+    let s = &app.state;
+    Json(json!({
+        "profiles": s["profiles"].clone(),
+        "default_profile": s["default_profile"].clone(),
+    }))
+}
+
+/// `GET /api/presets`: the preset names from the startup snapshot.
+async fn api_presets(State(app): State<AppState>, _auth: BearerAuth) -> Json<Value> {
+    Json(json!({"presets": app.state["presets"].clone()}))
+}
+
+/// The `/api/presets/{name}` payload: parsed preset plus raw TOML source,
+/// loaded live so the console edits a file that really exists on disk.
+fn preset_payload(name: &str) -> Result<Value> {
+    let known = list_presets()?;
+    if !known.iter().any(|n| n == name) {
+        bail!("preset '{name}' not found");
+    }
+    let (preset, source) = load_preset_with_source(name)?;
+    Ok(json!({
+        "name": name,
+        "preset": preset,
+        "source": source,
+    }))
+}
+
+/// `GET /api/presets/{name}`: 404 for an unknown name, 400 otherwise
+/// (token-checked when required).
+async fn api_preset(Path(name): Path<String>, _auth: BearerAuth) -> (StatusCode, Json<Value>) {
+    match preset_payload(&name) {
+        Ok(payload) => (StatusCode::OK, Json(payload)),
+        Err(err) => {
+            let message = err.to_string();
+            let status = if message == format!("preset '{name}' not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({"error": message})))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::auth_ok;
+    use super::{api_presets, api_profiles, auth_ok, build_state, preset_payload};
 
     #[test]
     fn no_token_configured_gives_open_access() {
@@ -278,5 +330,57 @@ mod tests {
     #[test]
     fn correct_token_is_accepted() {
         assert!(auth_ok(Some("secret"), Some("Bearer secret")));
+    }
+
+    /// `cargo test` runs with the repository root as working directory, so the
+    /// bundled `presets/` files are resolvable here.
+    #[test]
+    fn preset_payload_serves_the_triage_preset() {
+        let payload = preset_payload("triage").unwrap();
+        assert_eq!(payload["name"], "triage");
+
+        let questions = payload["preset"]["questions"].as_object().unwrap();
+        assert_eq!(
+            questions.keys().cloned().collect::<Vec<_>>(),
+            vec!["department".to_string(), "needs_human".to_string()]
+        );
+        assert_eq!(questions["department"]["type"], "choice");
+        assert_eq!(
+            questions["department"]["options"].as_array().unwrap().len(),
+            3
+        );
+        assert_eq!(questions["needs_human"]["type"], "noul");
+
+        let source = payload["source"].as_str().unwrap();
+        assert!(source.starts_with("# Example preset"));
+        assert!(source.contains("[questions.needs_human]\ntype = \"noul\""));
+    }
+
+    #[test]
+    fn preset_payload_unknown_name_is_not_found() {
+        let err = preset_payload("does-not-exist").unwrap_err().to_string();
+        assert_eq!(err, "preset 'does-not-exist' not found");
+    }
+
+    #[tokio::test]
+    async fn api_profiles_and_api_presets_expose_the_snapshot() {
+        let presets = vec!["triage".to_string(), "sentiment".to_string()];
+        let app = super::AppState {
+            state: build_state(None, &presets, false),
+            token: None,
+        };
+        let profiles = api_profiles(axum::extract::State(app.clone()), super::BearerAuth)
+            .await
+            .0;
+        assert_eq!(profiles["profiles"].as_array().unwrap().len(), 0);
+        assert!(profiles["default_profile"].is_null());
+
+        let presets_json = api_presets(axum::extract::State(app), super::BearerAuth)
+            .await
+            .0;
+        assert_eq!(
+            presets_json["presets"],
+            serde_json::json!(["triage", "sentiment"])
+        );
     }
 }
