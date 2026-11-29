@@ -1,0 +1,53 @@
+# AGENTS
+
+Guides for AI assistants (and humans) working in this repository.
+
+## What this project is
+Rone ("Rust One") : CLI Rust qui rend les modèles de décision System One
+(Clef, Laya, Jev…) utilisables en ligne de commande. Le binaire `rone`
+parle à un endpoint `/v1/systemone` compatible (LM Studio, mock local…).
+
+## Carte du dépôt
+- `src/lib.rs` — API publique **sans HTTP** : parsing/validation presets,
+  build_request, extraction de réponses, rendu (tables, latences).
+- `src/config.rs` — profiles serveur (`base_url`, `model`, `min_confidence`,
+  `api_key` (lit ou `env:VAR`), `timeout`) ; recherche de la config :
+  `--config` > `./rone.toml` > `~/.config/rone/rone.toml` (> XDG).
+- `src/main.rs` — clap : sous-commandes `ask`, `batch`, `eval`, `models`,
+  `mcp`, `upgrade`.
+- `src/mcp.rs` — MCP server stdio (tools `list_presets`, `list_profiles`,
+  `ask`, `batch`).
+- `src/mock.rs` / `src/bin/mock_server.rs` — mock axum déterministe de
+  `/v1/systemone` (port 8123 par défaut, `RONE_MOCK_PORT`).
+- `presets/*.toml` — 6 presets livrés (triage, sentiment, intent, severity,
+  escalation, compliance). Ordre de résolution : cwd → user config →
+  dir exécutable.
+- `examples/`, `tests/` — tests d'intégration tournent contre le mock.
+- `scripts/` — `install.sh`, `release.sh [triple]`, `render_formula.py`,
+  `update_tap.sh` (PUT Contents API), `upload_bottles.rb` (GHCR bottles).
+- `homebrew/rone.rb.tpl` — formule avec placeholders + `__BOTTLE_BLOCK__`.
+- `specs/` — specs locales, **non versionnées** (cf. `.gitignore`).
+
+## Commandes
+- `cargo check / test / clippy --all-targets`
+- `cargo run --bin mock_server` (+ `RONE_MOCK_PORT=<n>`)
+- Tests intégration (`tests/`) = serveurs épinglez-leur sur le mock ;
+  les assertions PINNENT des valeurs exactes (probabilités, JSON) :
+  si on change un comportement attendu, on met les tests à jour EN MÊME TEMPS.
+- Release : bump `version` dans Cargo.toml + entrée CHANGELOG.md → tag
+  `vX.Y.Z` pushé → workflow release.yml (bottles GHCR macos, gardefou
+  TAP_GITHUB_TOKEN) → tap oteissonniere/homebrew-rone.
+
+## Conventions à respecter
+- `anyhow` pour les erreurs ; `serde` derive partout.
+- Documentation rustdoc (`///`, `//!`) sur tout élément public : c'est le
+  contrat lu par les utilisateurs de la lib.
+- Sortie colorée : jamais sur non-TTY ; honorer `NO_COLOR` (module color).
+- Codes retour : `2` = erreur d'usage, `3` = min_confidence non atteint.
+- Pas de nouvelle dépendance non justifiée ; `axum 0.8` et `reqwest/rustls`
+  sont déjà là (pas d'OpenSSL).
+- Ne PAS committer secrets ni fichiers locaux (`rone.toml`, `specs/` ignorés).
+
+## Règles de collaboration
+- Ne jamais pousser sans validation explicite de l'utilisateur.
+- Un PR = une préoccupation ; commits atomiques, messages explicatifs.
