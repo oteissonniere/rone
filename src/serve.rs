@@ -10,6 +10,8 @@
 //! - `DELETE /api/presets/{name}` — remove a user preset (bundled ones are read-only)
 //! - `POST /api/profiles` — upsert a profile in the user config file
 //! - `DELETE /api/profiles/{name}` — remove a profile from the user config file
+//! - `POST /api/test` — run one request through the same pipeline as `rone ask`,
+//!   with optional dry-run and measured latency
 //!
 //! Guards: binding a non-loopback address requires a token (`--token` or the
 //! `RONE_SERVE_TOKEN` environment variable); every `/api/*` route then checks
@@ -17,9 +19,11 @@
 //! config location, never the versioned repository files; presets bundled
 //! with rone are read-only (a local copy shadows them instead).
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::{
     Router,
@@ -33,8 +37,11 @@ use serde_json::{Value, json};
 
 use anyhow::{Context, Result, bail};
 
-use rone::config::{Config, Profile, config_home, load_config};
-use rone::{list_presets, load_preset_with_source, parse_preset, preset_dirs, validate};
+use rone::config::{Config, Profile, config_home, load_config, resolve_target};
+use rone::{
+    below_threshold, build_request, extract_answers, list_presets, load_preset_with_source,
+    parse_preset, preset_dirs, read_state, validate,
+};
 
 /// What the console currently shows: the active config and preset names.
 /// Writers update it after each successful change so later reads stay fresh.
@@ -442,14 +449,14 @@ pub async fn serve(host: Option<String>, port: Option<u16>, token: Option<String
     let router = Router::new()
         .route("/", get(index))
         .route("/api/state", get(api_state))
-        .route("/api/profiles", get(api_profiles))
+        .route("/api/profiles", get(api_profiles).post(api_upsert_profile))
         .route("/api/presets", get(api_presets).post(api_create_preset))
         .route(
             "/api/presets/{name}",
             get(api_preset).delete(api_delete_preset),
         )
-        .route("/api/profiles", post(api_upsert_profile))
-        .route("/api/profiles/{name}", delete(api_delete_profile));
+        .route("/api/profiles/{name}", delete(api_delete_profile))
+        .route("/api/test", post(api_test));
 
     axum::serve(listener, router.with_state(app)).await?;
     Ok(())
@@ -648,17 +655,179 @@ async fn api_delete_profile(
     }
 }
 
+/// Body of `POST /api/test`: one request through the exact same pipeline as
+/// `rone ask` — load preset, resolve profile, build request, send or not.
+#[derive(Deserialize)]
+struct TestBody {
+    /// Name of a known preset (bundled, local or user).
+    preset: String,
+    /// The ticket text sent as the request state.
+    text: String,
+    /// Profile from the loaded config; omitted means the default profile.
+    #[serde(default)]
+    profile: Option<String>,
+    /// Build and display the request without sending it.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// Sends the built request to `{base_url}/systemone`, mirroring the send step
+/// of `rone ask`: same URL shape, Bearer header when a profile carries an API
+/// key, same error messages. Returns the parsed JSON body of the response.
+async fn post_systemone(
+    base_url: &str,
+    request: &Value,
+    api_key: Option<&str>,
+    timeout: Option<u64>,
+) -> Result<Value> {
+    let url = format!("{}/systemone", base_url.trim_end_matches('/'));
+    let mut builder = reqwest::Client::builder();
+    if let Some(seconds) = timeout {
+        builder = builder.timeout(Duration::from_secs(seconds));
+    }
+    let client = builder.build().context("failed to build the HTTP client")?;
+    let mut request_builder = client.post(&url).json(request);
+    if let Some(key) = api_key {
+        request_builder = request_builder.header("Authorization", format!("Bearer {key}"));
+    }
+    let response = request_builder
+        .send()
+        .await
+        .with_context(|| format!("failed to reach {url}"))?;
+    let status = response.status();
+    let body: Value = response
+        .json()
+        .await
+        .with_context(|| format!("invalid JSON from {url}"))?;
+    if !status.is_success() {
+        bail!("server returned {status}: {body}");
+    }
+    Ok(body)
+}
+
+/// `POST /api/test`: run the same request chain as `rone ask` for one preset —
+/// load it, resolve the profile, build the request, then either return it
+/// untouched (`dry_run`) or send it to `/v1/systemone`, extract the answers and
+/// report the measured latency with low-confidence warnings. 400 on invalid
+/// input, 404 on an unknown preset, 502 when the endpoint is unreachable.
+async fn api_test(
+    State(app): State<AppState>,
+    _auth: BearerAuth,
+    Json(body): Json<TestBody>,
+) -> (StatusCode, Json<Value>) {
+    let config = app
+        .snap
+        .lock()
+        .expect("snapshot lock poisoned")
+        .config
+        .clone();
+
+    let known = match list_presets() {
+        Ok(k) => k,
+        Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    };
+    if !known.iter().any(|name| name == &body.preset) {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            &format!("preset '{}' not found", body.preset),
+        );
+    }
+
+    let preset = match load_preset_with_source(&body.preset) {
+        Ok((preset, _source)) => preset,
+        Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    };
+    if let Err(err) = validate(&preset) {
+        return error_response(StatusCode::BAD_REQUEST, &err.to_string());
+    }
+    let state = match read_state(&Some(body.text), &None) {
+        Ok(state) => state,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, &err.to_string()),
+    };
+    let target = match resolve_target(
+        config.as_ref(),
+        body.profile.as_deref(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    ) {
+        Ok(target) => target,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, &err.to_string()),
+    };
+    let request = match build_request(&target.model, &state, &preset, &BTreeMap::new()) {
+        Ok(request) => request,
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, &err.to_string()),
+    };
+
+    if body.dry_run {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "preset": body.preset,
+                "model": target.model,
+                "dry_run": true,
+                "request": request,
+            })),
+        );
+    }
+
+    let started = Instant::now();
+    let response = match post_systemone(
+        &target.base_url,
+        &request,
+        target.api_key.as_deref(),
+        target.timeout,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(err) => return error_response(StatusCode::BAD_GATEWAY, &err.to_string()),
+    };
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    let answers = extract_answers(&response);
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(min) = target.min_confidence {
+        for (id, confidence) in below_threshold(&answers, min) {
+            match confidence {
+                Some(confidence) => warnings.push(format!(
+                    "answer '{id}': confidence {confidence:.2} is below threshold {min:.2}",
+                )),
+                None => warnings.push(format!(
+                    "answer '{id}': no confidence reported, threshold is {min:.2}",
+                )),
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "preset": body.preset,
+            "model": target.model,
+            "dry_run": false,
+            "answers": answers,
+            "elapsed_ms": elapsed_ms,
+            "warnings": warnings,
+        })),
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use rone::config::{Config, DEFAULT_BASE_URL, DEFAULT_MODEL, Profile};
 
     use super::{
-        AppState, DeleteOutcome, ProfileBody, Snapshot, api_presets, api_profiles, auth_ok,
-        build_new_preset, delete_user_preset, preset_payload, remove_profile, save_config_file,
-        upsert_profile,
+        AppState, DeleteOutcome, ProfileBody, Snapshot, StatusCode, TestBody, api_presets,
+        api_profiles, api_test, auth_ok, build_new_preset, delete_user_preset, preset_payload,
+        remove_profile, save_config_file, upsert_profile,
     };
 
     /// An in-memory server state for unit tests (no token, loopback mode).
@@ -891,5 +1060,190 @@ mod tests {
             );
             assert!(p.get("api_key").is_none());
         }
+    }
+
+    const TEST_STATE: &str = "I was billed twice for the same invoice.";
+
+    fn test_body(preset: &str, text: &str, profile: Option<&str>, dry_run: bool) -> TestBody {
+        TestBody {
+            preset: preset.to_string(),
+            text: text.to_string(),
+            profile: profile.map(str::to_string),
+            dry_run,
+        }
+    }
+
+    /// `cargo test` runs with the repository root as working directory, so the
+    /// bundled `presets/` files are resolvable here.
+    #[tokio::test]
+    async fn api_test_dry_run_builds_the_same_request_as_ask() {
+        let app = app_state(None, vec!["triage".to_string()]);
+        let (_, json) = api_test(
+            axum::extract::State(app),
+            super::BearerAuth,
+            axum::extract::Json(test_body("triage", TEST_STATE, None, true)),
+        )
+        .await;
+
+        assert!(json["dry_run"].as_bool().unwrap());
+        assert_eq!(json["model"], DEFAULT_MODEL);
+        let request = &json["request"];
+        assert_eq!(request["state"], TEST_STATE);
+        let department = &request["questions"]["department"];
+        assert_eq!(department["type"], "choice");
+        assert_eq!(department["instructions"], "Who should handle this?");
+        // The endpoint expects criteria as option -> description.
+        assert_eq!(department["criteria"]["billing"], "billing issues");
+        assert_eq!(department["criteria"]["technical"], "technical issues");
+        assert_eq!(department["criteria"]["sales"], "sales issues");
+        let needs_human = &request["questions"]["needs_human"];
+        assert_eq!(needs_human["type"], "noul");
+        assert!(needs_human.get("criteria").is_none());
+    }
+
+    #[tokio::test]
+    async fn api_test_unknown_preset_is_404() {
+        let app = app_state(None, vec!["triage".to_string()]);
+        let (status, json) = api_test(
+            axum::extract::State(app),
+            super::BearerAuth,
+            axum::extract::Json(test_body("ghost", TEST_STATE, None, true)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json["error"], "preset 'ghost' not found");
+    }
+
+    #[tokio::test]
+    async fn api_test_empty_text_is_400() {
+        let app = app_state(None, vec!["triage".to_string()]);
+        let (status, json) = api_test(
+            axum::extract::State(app),
+            super::BearerAuth,
+            axum::extract::Json(test_body("triage", "", None, true)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json["error"],
+            "empty input: provide text with --text, --file, or stdin"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_test_unknown_profile_without_config_is_400() {
+        let app = app_state(None, vec!["triage".to_string()]);
+        let (status, json) = api_test(
+            axum::extract::State(app),
+            super::BearerAuth,
+            axum::extract::Json(test_body("triage", TEST_STATE, Some("prod"), true)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json["error"],
+            "unknown profile 'prod': no rone.toml found (looked for $RONE_CONFIG, ./rone.toml and ~/.config/rone/rone.toml)"
+        );
+    }
+
+    /// Full round trip against the deterministic `mock_server` binary: pinned
+    /// answers, exactly one low-confidence warning, positive measured latency.
+    #[tokio::test]
+    async fn api_test_against_mock_pins_answers_and_latency() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        // The test binary runs from `target/<profile>/deps/`, where
+        // `CARGO_BIN_EXE_mock_server` is not defined; the binary sits beside it.
+        let exe_path = std::env::current_exe().expect("test executable path");
+        let profile_dir = exe_path
+            .parent()
+            .expect("deps directory")
+            .parent()
+            .expect("profile directory");
+        let mut child = std::process::Command::new(profile_dir.join(if cfg!(windows) {
+            "mock_server.exe"
+        } else {
+            "mock_server"
+        }))
+        .env("RONE_MOCK_PORT", port.to_string())
+        .spawn()
+        .expect("start mock server");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                Ok(_) => break,
+                Err(_) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                Err(_) => panic!("mock server did not start"),
+            }
+        }
+
+        let config = Config {
+            default_profile: Some("mock".into()),
+            profiles: BTreeMap::from([(
+                "mock".to_string(),
+                Profile {
+                    base_url: format!("http://127.0.0.1:{port}/v1"),
+                    model: DEFAULT_MODEL.to_string(),
+                    min_confidence: Some(0.9),
+                    api_key: None,
+                    timeout: Some(5),
+                },
+            )]),
+        };
+        let app = app_state(Some(config), vec!["triage".to_string()]);
+        let (status, json) = api_test(
+            axum::extract::State(app),
+            super::BearerAuth,
+            axum::extract::Json(test_body("triage", TEST_STATE, Some("mock"), false)),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(!json["dry_run"].as_bool().unwrap());
+        // Pinned mock values for this state + preset: department → sales.
+        let answers = &json["answers"];
+        assert_eq!(answers["department"]["choice"], "sales");
+        assert_eq!(answers["department"]["confidence"].as_f64(), Some(0.977));
+        assert_eq!(answers["needs_human"]["noul"].as_f64(), Some(0.761));
+        // Only `needs_human` sits under the 0.9 threshold, in preset order.
+        assert_eq!(
+            json["warnings"],
+            serde_json::json!(["answer 'needs_human': confidence 0.76 is below threshold 0.90"])
+        );
+        assert!(json["elapsed_ms"].as_f64().unwrap() > 0.0);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[tokio::test]
+    async fn api_test_unreachable_endpoint_is_502() {
+        let config = Config {
+            default_profile: Some("mock".into()),
+            profiles: BTreeMap::from([(
+                "mock".to_string(),
+                Profile {
+                    base_url: "http://127.0.0.1:1/v1".to_string(),
+                    ..Profile::default()
+                },
+            )]),
+        };
+        let app = app_state(Some(config), vec!["triage".to_string()]);
+        let (status, json) = api_test(
+            axum::extract::State(app),
+            super::BearerAuth,
+            axum::extract::Json(test_body("triage", TEST_STATE, Some("mock"), false)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("failed to reach")
+        );
     }
 }
