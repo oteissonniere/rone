@@ -95,7 +95,9 @@ const COOKIE_NAME: &str = "rone_token";
 fn cookie_token(cookie_header: Option<&str>) -> Option<String> {
     cookie_header.and_then(|header| {
         header.split(';').map(str::trim).find_map(|part| {
-            part.strip_prefix("rone_token=").filter(|v| !v.is_empty()).map(str::to_owned)
+            part.strip_prefix("rone_token=")
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
         })
     })
 }
@@ -106,9 +108,7 @@ fn cookie_token(cookie_header: Option<&str>) -> Option<String> {
 fn token_satisfied(expected: Option<&str>, header: Option<&str>, cookie: Option<&str>) -> bool {
     match expected {
         None => true,
-        Some(exp) => {
-            header.as_deref() == Some(&format!("Bearer {exp}")) || cookie.as_deref() == Some(exp)
-        }
+        Some(exp) => header == Some(format!("Bearer {exp}").as_str()) || cookie == Some(exp),
     }
 }
 
@@ -134,7 +134,11 @@ where
             .map(String::from);
         let cookie = cookie_token(parts.headers.get("cookie").and_then(|v| v.to_str().ok()));
         Box::pin(async move {
-            if token_satisfied(expected_token.as_deref(), header.as_deref(), cookie.as_deref()) {
+            if token_satisfied(
+                expected_token.as_deref(),
+                header.as_deref(),
+                cookie.as_deref(),
+            ) {
                 Ok(BearerAuth)
             } else {
                 Err(AuthRejected)
@@ -635,14 +639,16 @@ fn upsert_profile(config: &mut Config, body: &ProfileBody) -> Profile {
         base_url: body
             .base_url
             .clone()
-            .or_else(|| existing.and_then(|p| Some(p.base_url.clone())))
+            .or_else(|| existing.map(|p| p.base_url.clone()))
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
         model: body
             .model
             .clone()
-            .or_else(|| existing.and_then(|p| Some(p.model.clone())))
+            .or_else(|| existing.map(|p| p.model.clone()))
             .unwrap_or_else(|| DEFAULT_MODEL.to_string()),
-        min_confidence: body.min_confidence.or_else(|| existing.and_then(|p| p.min_confidence)),
+        min_confidence: body
+            .min_confidence
+            .or_else(|| existing.and_then(|p| p.min_confidence)),
         api_key: body
             .api_key
             .clone()
@@ -970,7 +976,11 @@ async fn api_login(
             headers.insert(SET_COOKIE, cookie_header(&body.token).parse().unwrap());
             (StatusCode::OK, headers, Json(json!({ "ok": true })))
         }
-        Some(_) => (StatusCode::UNAUTHORIZED, headers, Json(json!({ "error": "invalid token" }))),
+        Some(_) => (
+            StatusCode::UNAUTHORIZED,
+            headers,
+            Json(json!({ "error": "invalid token" })),
+        ),
         None => (
             StatusCode::UNAUTHORIZED,
             headers,
@@ -984,7 +994,9 @@ async fn api_logout() -> (StatusCode, HeaderMap, Json<Value>) {
     let mut headers = HeaderMap::new();
     headers.insert(
         SET_COOKIE,
-        format!("{COOKIE_NAME}=; Path=/; Max-Age=0; SameSite=Strict; HttpOnly").parse().unwrap(),
+        format!("{COOKIE_NAME}=; Path=/; Max-Age=0; SameSite=Strict; HttpOnly")
+            .parse()
+            .unwrap(),
     );
     (StatusCode::OK, headers, Json(json!({ "ok": true })))
 }
@@ -1159,10 +1171,10 @@ mod tests {
     use rone::config::{Config, DEFAULT_BASE_URL, DEFAULT_MODEL, Profile};
 
     use super::{
-        AppState, DeleteOutcome, LoginBody, ProfileBody, Snapshot, StatusCode, TestBody,
-        api_login, api_logout, api_presets, api_profiles, api_test, build_new_preset,
-        cookie_token, delete_user_preset, preset_payload, remove_profile, save_config_file,
-        token_satisfied, upsert_profile,
+        AppState, DeleteOutcome, LoginBody, ProfileBody, Snapshot, StatusCode, TestBody, api_login,
+        api_logout, api_presets, api_profiles, api_test, build_new_preset, cookie_token,
+        delete_user_preset, preset_payload, remove_profile, save_config_file, token_satisfied,
+        upsert_profile,
     };
 
     /// An in-memory server state for unit tests (no token, loopback mode).
@@ -1203,7 +1215,10 @@ mod tests {
     /// An in-memory server state as bound on a non-loopback host with a token.
     fn app_with_token(token: &str) -> AppState {
         AppState {
-            snap: Arc::new(Mutex::new(Snapshot { config: None, presets: Vec::new() })),
+            snap: Arc::new(Mutex::new(Snapshot {
+                config: None,
+                presets: Vec::new(),
+            })),
             auth_required: true,
             token: Some(token.to_string()),
         }
@@ -1224,15 +1239,23 @@ mod tests {
         assert!(!token_satisfied(Some("secret"), None, None));
         assert!(token_satisfied(Some("secret"), Some("Bearer secret"), None));
         assert!(token_satisfied(Some("secret"), None, Some("secret")));
-        assert!(token_satisfied(None, Some("Bearer whatever"), Some("whatever")));
+        assert!(token_satisfied(
+            None,
+            Some("Bearer whatever"),
+            Some("whatever")
+        ));
     }
 
     #[tokio::test]
     async fn api_login_sets_the_http_only_cookie_on_success() {
         let app = app_with_token("s3cret");
-        let (status, headers, body) =
-            api_login(axum::extract::State(app), axum::extract::Json(LoginBody { token: "s3cret".into() }))
-                .await;
+        let (status, headers, body) = api_login(
+            axum::extract::State(app),
+            axum::extract::Json(LoginBody {
+                token: "s3cret".into(),
+            }),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body.0["ok"], true);
         let cookie = headers.get("set-cookie").unwrap().to_str().unwrap();
@@ -1243,9 +1266,13 @@ mod tests {
     #[tokio::test]
     async fn api_login_rejects_a_wrong_token() {
         let app = app_with_token("s3cret");
-        let (status, _headers, body) =
-            api_login(axum::extract::State(app), axum::extract::Json(LoginBody { token: "wrong".into() }))
-                .await;
+        let (status, _headers, body) = api_login(
+            axum::extract::State(app),
+            axum::extract::Json(LoginBody {
+                token: "wrong".into(),
+            }),
+        )
+        .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(body.0["error"], "invalid token");
     }
@@ -1253,10 +1280,16 @@ mod tests {
     #[tokio::test]
     async fn api_login_without_configured_token_explains_open_access() {
         let app = app_state(None, Vec::new());
-        let (status, _headers, body) =
-            api_login(axum::extract::State(app), axum::extract::Json(LoginBody { token: "x".into() })).await;
+        let (status, _headers, body) = api_login(
+            axum::extract::State(app),
+            axum::extract::Json(LoginBody { token: "x".into() }),
+        )
+        .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(body.0["error"], "no token configured: loopback access is already open");
+        assert_eq!(
+            body.0["error"],
+            "no token configured: loopback access is already open"
+        );
     }
 
     #[tokio::test]
@@ -1264,7 +1297,14 @@ mod tests {
         let (status, headers, body) = api_logout().await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body.0["ok"], true);
-        assert!(headers.get("set-cookie").unwrap().to_str().unwrap().contains("Max-Age=0"));
+        assert!(
+            headers
+                .get("set-cookie")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=0")
+        );
     }
 
     /// `cargo test` runs with the repository root as working directory, so the
