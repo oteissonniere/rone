@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 176 40" fill="none" role="img" aria-labelledby="title">
+  <title id="title">rone — console de décision</title>
+  <rect x="1" y="1" width="38" height="38" rx="12" fill="#172A24"/>
+  <path d="M12 29V11h8.1a5.1 5.1 0 0 1 1.5 10l6.4 8" stroke="#D7F36B" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="27.5" cy="11.5" r="2.5" fill="#D7F36B"/>
+  <text x="50" y="29" fill="#172A24" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="28" font-weight="740" letter-spacing="-1.5">rone</text>
+</svg>

@@ -12,6 +12,8 @@
 //! - `DELETE /api/profiles/{name}` — remove a profile from the user config file
 //! - `POST /api/test` — run one request through the same pipeline as `rone ask`,
 //!   with optional dry-run and measured latency
+//! - `POST /api/login` — check a typed token and set the HttpOnly login cookie
+//! - `POST /api/logout` — clear that cookie
 //!
 //! Guards: binding a non-loopback address requires a token (`--token` or the
 //! `RONE_SERVE_TOKEN` environment variable); every `/api/*` route then checks
@@ -28,7 +30,7 @@ use std::time::{Duration, Instant};
 use axum::{
     Router,
     extract::{Path, State},
-    http::{StatusCode, request::Parts},
+    http::{HeaderMap, StatusCode, header::SET_COOKIE, request::Parts},
     response::{Html, IntoResponse, Json},
     routing::{delete, get, post},
 };
@@ -86,7 +88,32 @@ impl IntoResponse for AuthRejected {
     }
 }
 
-/// Extractor enforcing the bearer token on API routes when one is set.
+/// Name of the cookie that stores the login token in the browser.
+const COOKIE_NAME: &str = "rone_token";
+
+/// Extract `rone_token` from a `Cookie` header value, if present and non-empty.
+fn cookie_token(cookie_header: Option<&str>) -> Option<String> {
+    cookie_header.and_then(|header| {
+        header.split(';').map(str::trim).find_map(|part| {
+            part.strip_prefix("rone_token=").filter(|v| !v.is_empty()).map(str::to_owned)
+        })
+    })
+}
+
+/// Whether the required bearer token is satisfied by an `Authorization` header
+/// or the login cookie, or whether no token is configured at all (loopback:
+/// open access).
+fn token_satisfied(expected: Option<&str>, header: Option<&str>, cookie: Option<&str>) -> bool {
+    match expected {
+        None => true,
+        Some(exp) => {
+            header.as_deref() == Some(&format!("Bearer {exp}")) || cookie.as_deref() == Some(exp)
+        }
+    }
+}
+
+/// Extractor enforcing the bearer token on API routes when one is set — as a
+/// `Authorization: Bearer <token>` header or in the login cookie.
 struct BearerAuth;
 
 impl<S> axum::extract::FromRequestParts<S> for BearerAuth
@@ -100,13 +127,14 @@ where
         state: &S,
     ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
         let expected_token = state.app().token.clone();
-        let provided = parts
+        let header = parts
             .headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .map(String::from);
+        let cookie = cookie_token(parts.headers.get("cookie").and_then(|v| v.to_str().ok()));
         Box::pin(async move {
-            if auth_ok(expected_token.as_deref(), provided.as_deref()) {
+            if token_satisfied(expected_token.as_deref(), header.as_deref(), cookie.as_deref()) {
                 Ok(BearerAuth)
             } else {
                 Err(AuthRejected)
@@ -115,79 +143,332 @@ where
     }
 }
 
-/// Whether a provided `Authorization` header satisfies the required bearer
-/// token, or whether no token is configured at all (loopback: open access).
-fn auth_ok(expected: Option<&str>, provided: Option<&str>) -> bool {
-    match expected {
-        None => true,
-        Some(exp) => provided == Some(&format!("Bearer {exp}")),
-    }
-}
-
 /// The console page served at `/`.
-const INDEX_HTML: &str = r#"<!doctype html>
+const INDEX_HTML: &str = r###"<!doctype html>
 <html lang="fr">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#f3f4ed">
 <title>Rone — console embarquée</title>
 <style>
-  body { font-family: ui-monospace, SFMono-Regular, monospace; max-width: 760px; margin: 1.5rem auto; color: #222; padding: 0 1rem; }
-  h1 { font-size: 1.25rem; }
-  h2 { font-size: 1rem; margin-top: 1.25rem; }
-  table { border-collapse: collapse; width: 100%; }
-  th, td { text-align: left; padding: .3rem .6rem; border-bottom: 1px solid #ddd; }
-  .chip { display: inline-block; border: 1px solid #bbb; border-radius: .4rem; padding: .15rem .55rem; margin: 0 .3rem .3rem 0; }
-  .muted { color: #777; font-size: .85rem; }
-  input { font: inherit; padding: .25rem .4rem; }
+  :root { color-scheme:light; --paper:#f3f4ed; --surface:#fffefa; --ink:#172a24; --muted:#66766e; --line:#d9ded5; --accent:#d7f36b; --accent-ink:#172a24; --danger:#a63d35; --radius:14px; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--paper); color:var(--ink); font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; font-size:15px; line-height:1.55; }
+  .shell { width:min(1240px,calc(100% - 64px)); margin:0 auto; }
+  .topbar { display:flex; align-items:center; justify-content:space-between; gap:24px; padding:26px 0 22px; border-bottom:1px solid var(--line); }
+  .brand { display:flex; align-items:center; gap:12px; color:var(--ink); text-decoration:none; }
+  .brand-mark { width:38px; height:38px; color:var(--ink); flex:none; }
+  .brand-name { font-size:20px; font-weight:740; letter-spacing:-.055em; }
+  .brand-meta { display:flex; align-items:center; gap:10px; color:var(--muted); font:500 12px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  .brand-meta::before { content:""; width:7px; height:7px; border-radius:50%; background:#70844b; box-shadow:0 0 0 3px #e4e9d7; }
+  main { padding:44px 0 80px; }
+  .intro { display:flex; align-items:flex-end; justify-content:space-between; gap:24px; padding:0 0 30px; }
+  h1 { margin:0; font-size:clamp(30px,4vw,44px); line-height:1.05; letter-spacing:-.055em; font-weight:660; }
+  .intro p { margin:10px 0 0; color:var(--muted); font-size:15px; }
+  #version { display:inline-block; margin-left:8px; padding:5px 8px; border:1px solid var(--line); border-radius:999px; color:var(--muted); vertical-align:middle; font:500 11px/1.1 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  #err { margin:0 0 20px; color:var(--danger); font-size:13px; }
+  section { margin-top:18px; padding:24px; border:1px solid var(--line); border-radius:var(--radius); background:var(--surface); box-shadow:0 2px 5px #172a2408; }
+  h2 { display:flex; align-items:center; gap:10px; margin:0 0 18px; font-size:17px; line-height:1.25; letter-spacing:-.025em; font-weight:650; }
+  h2::before { content:""; width:8px; height:8px; border-radius:2px; background:var(--accent); box-shadow:0 0 0 1px #172a2415; }
+  table { width:100%; border-collapse:collapse; margin:8px 0 18px; font-size:13px; }
+  th { color:var(--muted); font:600 10px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace; letter-spacing:.045em; text-transform:uppercase; }
+  th,td { padding:13px 11px; border-bottom:1px solid #e8ebe4; text-align:left; vertical-align:middle; }
+  td:first-child { color:var(--ink); font-weight:620; }
+  td:nth-child(2),td:nth-child(3) { font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; overflow-wrap:anywhere; }
+  tr:last-child td { border-bottom:0; }
+  button,input,textarea,select { font:inherit; }
+  button { min-height:38px; padding:8px 13px; border:1px solid var(--line); border-radius:9px; background:#fff; color:var(--ink); cursor:pointer; transition:transform .16s ease,background .16s ease,border-color .16s ease; }
+  button:hover { transform:translateY(-1px); border-color:#aeb8aa; }
+  button:active { transform:translateY(1px); }
+  button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible { outline:3px solid #8caa42; outline-offset:2px; }
+  button[type="submit"],#preset-save,#login-submit { border-color:var(--accent); background:var(--accent); color:var(--accent-ink); font-weight:650; }
+  input,textarea,select { min-height:40px; padding:9px 11px; border:1px solid #cfd6cc; border-radius:8px; background:#fff; color:var(--ink); }
+  input::placeholder,textarea::placeholder { color:#829087; }
+  label { display:inline-flex; flex-direction:column; gap:6px; margin:0 10px 12px 0; color:#53635b; font-size:12px; font-weight:560; }
+  label input,label select { min-width:190px; color:var(--ink); font-size:13px; font-weight:400; }
+  #profile-form { display:flex; flex-wrap:wrap; align-items:flex-end; gap:0 8px; padding:14px; border-radius:10px; background:#f4f5ef; }
+  #profile-form button { margin-bottom:12px; }
+  .chip { display:inline-flex; align-items:center; min-height:34px; padding:6px 11px; margin:0 6px 8px 0; border:1px solid var(--line); border-radius:999px; background:#fff; color:#45564d; font:12px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace; cursor:pointer; transition:transform .16s ease,border-color .16s ease,background .16s ease; }
+  .chip:hover { transform:translateY(-1px); border-color:#94a17e; }
+  .chip.selected { border-color:var(--ink); background:var(--ink); color:#fff; }
+  .muted { color:var(--muted); font-size:12px; }
+  section > .muted { margin:12px 0 0; }
+  .warn { color:var(--danger); margin-top:12px; }
+  pre { max-width:100%; padding:16px; overflow:auto; border:1px solid var(--line); border-radius:10px; background:#f3f4ef; color:#273b32; font:12px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  textarea.editor { display:block; width:100%; min-height:220px; resize:vertical; font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  #preset-editor { margin-top:16px; }
+  #preset-name { min-width:min(320px,100%); }
+  #test-form { display:flex; flex-wrap:wrap; align-items:flex-end; gap:0 12px; margin-bottom:12px; }
+  #test-form label { flex-direction:row; align-items:center; align-self:center; }
+  #test-form label select { min-width:160px; }
+  #test-result table { margin-top:16px; }
+  #login { margin:20px auto; max-width:480px; padding:24px; border:1px solid var(--line); border-radius:var(--radius); background:var(--surface); }
+  #logout { float:right; }
+  details { margin-top:14px; color:var(--muted); font-size:13px; }
+  summary { cursor:pointer; }
+  [hidden] { display:none !important; }
+  @media(max-width:700px) {
+    .shell { width:calc(100% - 32px); } .topbar { padding:18px 0; } .brand-meta { font-size:10px; } main { padding:32px 0 56px; }
+    .intro { align-items:flex-start; flex-direction:column; gap:10px; padding-bottom:20px; } section { padding:18px 15px; margin-top:12px; }
+    #profile-form { display:grid; grid-template-columns:1fr; gap:0; padding:12px; } label { margin-right:0; } label input,label select { width:100%; min-width:0; }
+    #profile-form button { margin:2px 0 0; } #profiles { overflow-x:auto; } #profiles table { min-width:700px; }
+    #test-form { align-items:stretch; flex-direction:column; } #test-form label { align-self:stretch; } #test-form label select { flex:1; min-width:0; }
+    #test-form button { width:100%; } #test-result { overflow-x:auto; } #test-result table { min-width:560px; }
+  }
+  @media(prefers-reduced-motion:reduce) { *,*::before,*::after { scroll-behavior:auto !important; transition-duration:.01ms !important; } }
 </style>
 </head>
 <body>
-<h1>Rone — console embarquée</h1>
-<p id="err" class="muted"></p>
-<div id="login" hidden>
-  <label>Token <input id="token" type="password"></label>
-  <button onclick="refresh()">Envoyer</button>
+<div class="shell">
+<header class="topbar">
+  <a class="brand" href="/" aria-label="Rone, accueil">
+    <svg class="brand-mark" viewBox="0 0 40 40" fill="none" aria-hidden="true"><rect x="1" y="1" width="38" height="38" rx="12" fill="currentColor"/><path d="M12 29V11h8.1a5.1 5.1 0 0 1 1.5 10l6.4 8" stroke="#D7F36B" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><circle cx="27.5" cy="11.5" r="2.5" fill="#D7F36B"/></svg>
+    <span class="brand-name">rone</span>
+  </a>
+  <div class="brand-meta">System One · console locale</div>
+</header>
+<main>
+<div class="intro">
+  <div><h1>Console de décision <span id="version"></span></h1><p>Profils, modèles et presets au même endroit.</p></div>
+  <button id="logout" hidden>Déconnexion</button>
 </div>
-<div id="content"></div>
+<p id="err" class="muted"></p>
+
+<div id="login" hidden>
+  <h2>Connexion</h2>
+  <p class="muted">Serveur protégé : saisissez le token (--token ou RONE_SERVE_TOKEN). Il sera conservé dans un cookie.</p>
+  <input id="login-token" type="password" placeholder="token">
+  <button id="login-submit">Se connecter</button>
+</div>
+
+<section>
+<h2>Profils</h2>
+<div id="profiles"></div>
+<form id="profile-form">
+  <label>nom <input name="name"></label>
+  <label>base_url <input name="base_url" placeholder="http://localhost:1234/v1"></label>
+  <label>model <input name="model" placeholder="laya"></label>
+  <label>min_confidence <input name="min_confidence" type="number" step="0.05"></label>
+  <label>timeout <input name="timeout" type="number"></label>
+  <label>api_key <input name="api_key" placeholder="plain ou env:VAR"></label>
+  <button type="submit">Ajouter / modifier</button>
+</form>
+<p class="muted">Écriture dans ~/.config/rone/rone.toml — les champs omis gardent leur valeur existante (la clé API n'est jamais effacée).</p>
+</section>
+
+<section>
+<h2>Presets</h2>
+<div id="preset-list"></div>
+<div id="preset-editor" hidden>
+  <label>nom <input id="preset-name"></label>
+  <textarea id="preset-source" class="editor"></textarea>
+  <p><button id="preset-save">Enregistrer</button> <button id="preset-delete">Supprimer (copy user)</button></p>
+  <details><summary>Preset parsé</summary><pre id="preset-parsed"></pre></details>
+  <p class="muted">Validation server-side ; écriture uniquement dans le dossier presets de l'user. Les presets livrés avec rone sont en lecture seule.</p>
+</div>
+<button id="preset-new">Nouveau preset…</button>
+</section>
+
+<section>
+<h2>Test Lab</h2>
+<form id="test-form">
+  <label>preset <select id="test-preset"></select></label>
+  <label>profil <select id="test-profile"><option value="">(par défaut)</option></select></label>
+  <button type="submit">Exécuter</button>
+  <label class="muted"><input id="test-dry-run" type="checkbox"> dry-run (ne pas envoyer la requête)</label>
+</form>
+<textarea id="test-text" class="editor"></textarea>
+<div id="test-result"></div>
+</section>
+
 <script>
-let TOKEN = localStorage.token || "";
+const EXAMPLE_TEXT = 'I was billed twice for the same invoice, please refund the duplicate.';
+let STATE = null;
+let selectedPreset = null;
+
+function esc(s) { return String(s).replace(/[<>&]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c])); }
+function dash(v) { return v == null ? '—' : esc(String(v)); }
+function showErr(msg) { document.getElementById('err').textContent = msg; }
+
+async function api(path, method, bodyObj) {
+  const opts = { method: method || 'GET', headers: { 'Content-Type': 'application/json' } };
+  if (bodyObj !== undefined) opts.body = JSON.stringify(bodyObj);
+  const resp = await fetch(path, opts);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error((data.error || 'HTTP ' + resp.status) + ' — ' + path);
+  return data;
+}
+
 async function refresh() {
-  const headers = TOKEN ? { Authorization: "Bearer " + TOKEN } : {};
-  const resp = await fetch("/api/state", { headers });
-  if (!resp.ok) {
-    document.getElementById("err").textContent = "HTTP " + resp.status;
-    document.getElementById("login").hidden = false;
+  try {
+    STATE = await api('/api/state');
+    render();
+    showErr('');
+  } catch (e) {
+    if (/401/.test(e.message)) { document.getElementById('login').hidden = false; return; }
+    showErr(e.message);
+  }
+}
+
+function render() {
+  const s = STATE;
+  document.getElementById('login').hidden = true;
+  document.getElementById('logout').hidden = !s.auth_required;
+  document.getElementById('version').textContent = 'v' + s.version;
+  renderProfiles(s);
+  renderPresetList(s);
+  fillTestSelects(s);
+}
+
+function renderProfiles(s) {
+  let html = '<table><tr><th>profil</th><th>base_url</th><th>model</th><th>min_confidence</th><th>timeout (s)</th><th></th></tr>';
+  for (const p of s.profiles) {
+    const mark = p.default ? ' *' : '';
+    html += '<tr><td>' + esc(p.name + mark) + '</td><td>' + esc(p.base_url) + '</td><td>' + esc(p.model)
+      + '</td><td>' + dash(p.min_confidence) + '</td><td>' + dash(p.timeout) + '</td>'
+      + '<td><button onclick="setDefaultProfile(\'' + esc(p.name) + '\')">défaut</button> '
+      + '<button onclick="deleteProfile(\'' + esc(p.name) + '\')">✕</button></td></tr>';
+  }
+  html += '</table>';
+  if (s.default_profile) html += '<p class="muted">* = profil par défaut (' + esc(s.default_profile) + ')</p>';
+  document.getElementById('profiles').innerHTML = html;
+}
+
+async function setDefaultProfile(name) {
+  const p = STATE.profiles.find(x => x.name === name);
+  const body = { name, default: true };
+  if (p.base_url) body.base_url = p.base_url;
+  if (p.model) body.model = p.model;
+  if (p.min_confidence != null) body.min_confidence = p.min_confidence;
+  if (p.timeout != null) body.timeout = p.timeout;
+  try { await api('/api/profiles', 'POST', body); refresh(); } catch (e) { showErr(e.message); }
+}
+
+async function deleteProfile(name) {
+  try { await api('/api/profiles/' + encodeURIComponent(name), 'DELETE'); refresh(); } catch (e) { showErr(e.message); }
+}
+
+document.getElementById('profile-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const f = Object.fromEntries(new FormData(e.target).entries());
+  const body = { name: f.name };
+  if (f.base_url) body.base_url = f.base_url;
+  if (f.model) body.model = f.model;
+  if (f.min_confidence !== '' && !Number.isNaN(Number(f.min_confidence))) body.min_confidence = Number(f.min_confidence);
+  if (f.timeout !== '' && !Number.isNaN(Number(f.timeout))) body.timeout = Number(f.timeout);
+  if (f.api_key) body.api_key = f.api_key;
+  try { await api('/api/profiles', 'POST', body); refresh(); } catch (err) { showErr(err.message); }
+});
+
+function renderPresetList(s) {
+  document.getElementById('preset-list').innerHTML = s.presets.map(n =>
+    '<span class="chip' + (n === selectedPreset ? ' selected' : '') + '" onclick="selectPreset(\'' + esc(n) + '\')">' + esc(n) + '</span>'
+  ).join('');
+}
+
+async function selectPreset(name) {
+  selectedPreset = name;
+  try {
+    const d = await api('/api/presets/' + encodeURIComponent(name));
+    document.getElementById('preset-editor').hidden = false;
+    document.getElementById('preset-name').value = d.name;
+    document.getElementById('preset-source').value = d.source;
+    document.getElementById('preset-parsed').textContent = JSON.stringify(d.preset, null, 2);
+    renderPresetList(STATE);
+  } catch (e) { showErr(e.message); }
+}
+
+function resetEditor() {
+  selectedPreset = null;
+  document.getElementById('preset-editor').hidden = true;
+  document.getElementById('preset-name').value = '';
+  document.getElementById('preset-source').value = '';
+  document.getElementById('preset-parsed').textContent = '';
+}
+
+document.getElementById('preset-new').onclick = () => {
+  resetEditor();
+  document.getElementById('preset-editor').hidden = false;
+  document.getElementById('preset-name').focus();
+};
+
+document.getElementById('preset-save').onclick = async () => {
+  const name = document.getElementById('preset-name').value.trim();
+  const source = document.getElementById('preset-source').value;
+  if (!name) { showErr('nom de preset requis'); return; }
+  try { await api('/api/presets', 'POST', { name, source }); refresh(); selectPreset(name); } catch (e) { showErr(e.message); }
+};
+
+document.getElementById('preset-delete').onclick = async () => {
+  if (!selectedPreset) return;
+  try { await api('/api/presets/' + encodeURIComponent(selectedPreset), 'DELETE'); resetEditor(); refresh(); } catch (e) { showErr(e.message); }
+};
+
+function fillTestSelects(s) {
+  const sel = document.getElementById('test-preset');
+  const current = sel.value;
+  sel.innerHTML = s.presets.map(n => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('');
+  if (current && s.presets.includes(current)) sel.value = current; else if (s.presets.length) sel.value = s.presets[0];
+
+  const prof = document.getElementById('test-profile');
+  const curp = prof.value;
+  prof.innerHTML = '<option value="">(par défaut)</option>' + s.profiles.map(p => '<option value="' + esc(p.name) + '">' + esc(p.name) + '</option>').join('');
+  if (curp && s.profiles.some(p => p.name === curp)) prof.value = curp;
+
+  const text = document.getElementById('test-text');
+  if (!text.value.trim()) text.value = EXAMPLE_TEXT;
+}
+
+document.getElementById('test-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const body = { preset: document.getElementById('test-preset').value, text: document.getElementById('test-text').value };
+  const prof = document.getElementById('test-profile').value;
+  if (prof) body.profile = prof;
+  body.dry_run = document.getElementById('test-dry-run').checked;
+  try { renderTestResult(await api('/api/test', 'POST', body)); } catch (err) { showErr(err.message); }
+});
+
+function renderTestResult(r) {
+  const out = document.getElementById('test-result');
+  if (r.dry_run) {
+    out.innerHTML = '<p class="muted">dry-run — requête construite, non envoyée (modèle ' + esc(r.model) + ') :</p><pre>'
+      + esc(JSON.stringify(r.request, null, 2)) + '</pre>';
     return;
   }
-  render(await resp.json());
-}
-function esc(s) { return String(s).replace(/[<>&]/g, c => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c])); }
-function dash(v) { return v == null ? "—" : esc(v); }
-function render(s) {
-  let html = '<p class="muted">rone v' + esc(s.version) + "</p>";
-  html += "<h2>Profils</h2><table><tr><th>n.</th><th>base_url</th><th>model</th><th>min_confidence</th><th>timeout (s)</th></tr>";
-  for (const p of s.profiles) {
-    const mark = p.default ? " *" : "";
-    html += "<tr><td>" + esc(p.name + mark) + "</td><td>" + esc(p.base_url)
-      + "</td><td>" + esc(p.model) + "</td><td>" + dash(p.min_confidence)
-      + "</td><td>" + dash(p.timeout) + "</td></tr>";
+  let rows = '';
+  for (const id of Object.keys(r.answers)) {
+    const a = r.answers[id];
+    const conf = a.confidence != null ? a.confidence : (a.noul != null ? a.noul : a.prob);
+    const pct = v => (Number(v) * 100).toFixed(1) + ' %';
+    const probs = a.probabilities ? Object.entries(a.probabilities).map(([k, v]) => esc(k) + ' ' + pct(v)).join(', ') : '';
+    rows += '<tr><td>' + esc(id) + '</td><td>' + dash(a.choice) + '</td><td>' + (conf != null ? pct(conf) : '—') + '</td><td class="muted">' + probs + '</td></tr>';
   }
-  html += "</table>";
-  if (s.default_profile) html += '<p class="muted">* = profil par défaut (' + esc(s.default_profile) + ")</p>";
-  html += "<h2>Presets</h2>" + s.presets.map(x => '<span class="chip">' + esc(x) + "</span>").join("");
-  document.getElementById("content").innerHTML = html;
-  document.getElementById("login").hidden = true;
-  document.getElementById("err").textContent = "";
+  let html = '<p class="muted">' + esc(r.preset) + ' — modèle ' + esc(r.model) + ' — ' + r.elapsed_ms.toFixed(0) + ' ms</p>';
+  html += '<table><tr><th>question</th><th>réponse</th><th>confiance</th><th>probabilités</th></tr>' + rows + '</table>';
+  if (r.warnings && r.warnings.length) {
+    html += '<ul class="warn">' + r.warnings.map(w => '<li>' + esc(w) + '</li>').join('') + '</ul>';
+  }
+  out.innerHTML = html;
 }
-document.getElementById("token").onchange = e => {
-  TOKEN = e.target.value;
-  localStorage.token = TOKEN;
-  refresh();
+
+document.getElementById('login-submit').onclick = async () => {
+  const token = document.getElementById('login-token').value;
+  if (!token) return;
+  try { await api('/api/login', 'POST', { token }); refresh(); } catch (e) { showErr(e.message); }
 };
+
+document.getElementById('logout').onclick = async () => {
+  try { await api('/api/logout', 'POST', {}); document.getElementById('login-token').value = ''; refresh(); } catch (e) { showErr(e.message); }
+};
+
+document.getElementById('test-text').value = EXAMPLE_TEXT;
 refresh();
 </script>
+</main>
+</div>
 </body>
-</html>"#;
+</html>"###;
 
 /// Whether `host` points at the local machine.
 fn is_loopback(host: &str) -> bool {
@@ -344,21 +625,29 @@ fn valid_profile_name(name: &str) -> Result<()> {
 }
 
 /// Insert or replace one profile in a config; `default: true` also makes it
-/// the default profile.
+/// the default profile. Fields omitted from the body keep the existing
+/// profile's values (an API key can thus never be wiped by the console),
+/// falling back to the built-in defaults when there is nothing to keep.
 fn upsert_profile(config: &mut Config, body: &ProfileBody) -> Profile {
     use rone::config::{DEFAULT_BASE_URL, DEFAULT_MODEL};
+    let existing = config.profiles.get(&body.name);
     let profile = Profile {
         base_url: body
             .base_url
             .clone()
+            .or_else(|| existing.and_then(|p| Some(p.base_url.clone())))
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
         model: body
             .model
             .clone()
+            .or_else(|| existing.and_then(|p| Some(p.model.clone())))
             .unwrap_or_else(|| DEFAULT_MODEL.to_string()),
-        min_confidence: body.min_confidence,
-        api_key: body.api_key.clone(),
-        timeout: body.timeout,
+        min_confidence: body.min_confidence.or_else(|| existing.and_then(|p| p.min_confidence)),
+        api_key: body
+            .api_key
+            .clone()
+            .or_else(|| existing.and_then(|p| p.api_key.as_ref().cloned())),
+        timeout: body.timeout.or_else(|| existing.and_then(|p| p.timeout)),
     };
     config.profiles.insert(body.name.clone(), profile.clone());
     if body.default {
@@ -456,7 +745,9 @@ pub async fn serve(host: Option<String>, port: Option<u16>, token: Option<String
             get(api_preset).delete(api_delete_preset),
         )
         .route("/api/profiles/{name}", delete(api_delete_profile))
-        .route("/api/test", post(api_test));
+        .route("/api/test", post(api_test))
+        .route("/api/login", post(api_login))
+        .route("/api/logout", post(api_logout));
 
     axum::serve(listener, router.with_state(app)).await?;
     Ok(())
@@ -655,6 +946,49 @@ async fn api_delete_profile(
     }
 }
 
+/// Body of `POST /api/login`: the token typed in the console login form.
+#[derive(Deserialize)]
+struct LoginBody {
+    /// The bearer token to check against the server's configured token.
+    token: String,
+}
+
+/// Set-Cookie header storing a validated token (or clearing the cookie).
+fn cookie_header(token: &str) -> String {
+    format!("{COOKIE_NAME}={token}; Path=/; SameSite=Strict; HttpOnly")
+}
+
+/// `POST /api/login`: check the typed token; on success set an HttpOnly
+/// `rone_token` cookie so later requests are authenticated without the header.
+async fn api_login(
+    State(app): State<AppState>,
+    Json(body): Json<LoginBody>,
+) -> (StatusCode, HeaderMap, Json<Value>) {
+    let mut headers = HeaderMap::new();
+    match app.token.as_deref() {
+        Some(expected) if body.token == expected => {
+            headers.insert(SET_COOKIE, cookie_header(&body.token).parse().unwrap());
+            (StatusCode::OK, headers, Json(json!({ "ok": true })))
+        }
+        Some(_) => (StatusCode::UNAUTHORIZED, headers, Json(json!({ "error": "invalid token" }))),
+        None => (
+            StatusCode::UNAUTHORIZED,
+            headers,
+            Json(json!({ "error": "no token configured: loopback access is already open" })),
+        ),
+    }
+}
+
+/// `POST /api/logout`: clear the login cookie.
+async fn api_logout() -> (StatusCode, HeaderMap, Json<Value>) {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        SET_COOKIE,
+        format!("{COOKIE_NAME}=; Path=/; Max-Age=0; SameSite=Strict; HttpOnly").parse().unwrap(),
+    );
+    (StatusCode::OK, headers, Json(json!({ "ok": true })))
+}
+
 /// Body of `POST /api/test`: one request through the exact same pipeline as
 /// `rone ask` — load preset, resolve profile, build request, send or not.
 #[derive(Deserialize)]
@@ -825,9 +1159,10 @@ mod tests {
     use rone::config::{Config, DEFAULT_BASE_URL, DEFAULT_MODEL, Profile};
 
     use super::{
-        AppState, DeleteOutcome, ProfileBody, Snapshot, StatusCode, TestBody, api_presets,
-        api_profiles, api_test, auth_ok, build_new_preset, delete_user_preset, preset_payload,
-        remove_profile, save_config_file, upsert_profile,
+        AppState, DeleteOutcome, LoginBody, ProfileBody, Snapshot, StatusCode, TestBody,
+        api_login, api_logout, api_presets, api_profiles, api_test, build_new_preset,
+        cookie_token, delete_user_preset, preset_payload, remove_profile, save_config_file,
+        token_satisfied, upsert_profile,
     };
 
     /// An in-memory server state for unit tests (no token, loopback mode).
@@ -854,20 +1189,82 @@ mod tests {
 
     #[test]
     fn no_token_configured_gives_open_access() {
-        assert!(auth_ok(None, None));
-        assert!(auth_ok(None, Some("Bearer anything")));
+        assert!(token_satisfied(None, None, None));
+        assert!(token_satisfied(None, Some("Bearer anything"), None));
     }
 
     #[test]
     fn missing_or_wrong_token_is_rejected() {
-        assert!(!auth_ok(Some("secret"), None));
-        assert!(!auth_ok(Some("secret"), Some("Bearer wrong")));
-        assert!(!auth_ok(Some("secret"), Some("secret")));
+        assert!(!token_satisfied(Some("secret"), None, None));
+        assert!(!token_satisfied(Some("secret"), Some("Bearer wrong"), None));
+        assert!(!token_satisfied(Some("secret"), Some("secret"), None));
+    }
+
+    /// An in-memory server state as bound on a non-loopback host with a token.
+    fn app_with_token(token: &str) -> AppState {
+        AppState {
+            snap: Arc::new(Mutex::new(Snapshot { config: None, presets: Vec::new() })),
+            auth_required: true,
+            token: Some(token.to_string()),
+        }
     }
 
     #[test]
-    fn correct_token_is_accepted() {
-        assert!(auth_ok(Some("secret"), Some("Bearer secret")));
+    fn cookie_token_reads_the_login_cookie() {
+        assert!(cookie_token(None).is_none());
+        assert_eq!(
+            cookie_token(Some("a=1; rone_token=s3cret")),
+            Some("s3cret".to_string())
+        );
+        assert_eq!(cookie_token(Some("rone_token=")), None);
+    }
+
+    #[test]
+    fn token_satisfied_accepts_the_header_or_the_cookie() {
+        assert!(!token_satisfied(Some("secret"), None, None));
+        assert!(token_satisfied(Some("secret"), Some("Bearer secret"), None));
+        assert!(token_satisfied(Some("secret"), None, Some("secret")));
+        assert!(token_satisfied(None, Some("Bearer whatever"), Some("whatever")));
+    }
+
+    #[tokio::test]
+    async fn api_login_sets_the_http_only_cookie_on_success() {
+        let app = app_with_token("s3cret");
+        let (status, headers, body) =
+            api_login(axum::extract::State(app), axum::extract::Json(LoginBody { token: "s3cret".into() }))
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.0["ok"], true);
+        let cookie = headers.get("set-cookie").unwrap().to_str().unwrap();
+        assert!(cookie.starts_with("rone_token=s3cret"));
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+    }
+
+    #[tokio::test]
+    async fn api_login_rejects_a_wrong_token() {
+        let app = app_with_token("s3cret");
+        let (status, _headers, body) =
+            api_login(axum::extract::State(app), axum::extract::Json(LoginBody { token: "wrong".into() }))
+                .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body.0["error"], "invalid token");
+    }
+
+    #[tokio::test]
+    async fn api_login_without_configured_token_explains_open_access() {
+        let app = app_state(None, Vec::new());
+        let (status, _headers, body) =
+            api_login(axum::extract::State(app), axum::extract::Json(LoginBody { token: "x".into() })).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body.0["error"], "no token configured: loopback access is already open");
+    }
+
+    #[tokio::test]
+    async fn api_logout_clears_the_cookie() {
+        let (status, headers, body) = api_logout().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.0["ok"], true);
+        assert!(headers.get("set-cookie").unwrap().to_str().unwrap().contains("Max-Age=0"));
     }
 
     /// `cargo test` runs with the repository root as working directory, so the

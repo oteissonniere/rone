@@ -1,24 +1,49 @@
+<p align="center">
+  <img src="Charte/rone-wordmark.svg" alt="rone — console de décision" width="176">
+</p>
+
 # Rone
 
-**Rone** (*Rust One*, for *System One*) is a small Rust tool that makes
-[System One](#background) decision models (Clef, Laya, Jev and compatible
-models) pleasant to use from the command line.
+> **Make decisions readable.** A focused Rust CLI and local console for
+> System One models.
 
-> **Status: working skeleton.** A `rone ask` CLI and a `rone mcp` server are
-> implemented and tested against a live `/v1/systemone` endpoint, plus a
-> deterministic mock server for offline testing. The interface shown below
-> is still a draft and names/flags may change.
+Rone (*Rust One*) connects [System One](#background) decision models — Clef,
+Laya, Jev and compatible endpoints — to command-line workflows. Send a state
+and typed questions; get structured choices and probabilities back.
+
+> **Project status:** the CLI, MCP server, deterministic mock server and
+> embedded web console are implemented. The console manages profiles,
+> presets and test requests (`rone serve`).
+
+## Quick start
+
+Install the latest release:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/oteissonniere/rone/main/scripts/install.sh | sh
+```
+
+Run a preset against a ticket, then start the local web console if you want to
+manage profiles and presets in a browser:
+
+```bash
+rone ask --preset triage --text "I was billed twice, please refund the duplicate."
+rone serve
+```
+
+See [Installation](#installation) for Homebrew, source builds, platform
+support and version-pinning options.
 
 ## Why
 
-System One models don't write text. You send them a *state* and a set of
-*typed questions*, and they return a probability for every allowed option.
-That is great for routing, triage and guardrails, but the request format is a
-fairly verbose JSON document, and writing it by hand is much less natural than
-talking to a chat LLM.
+System One models don't write prose. Give them a *state* and *typed questions*,
+and they return probabilities for the allowed answers. That makes them useful
+for routing, triage and guardrails, though their JSON requests can be verbose.
 
-Rone sits between you and the model. It should take care of the JSON so you
-only have to provide what actually changes: the input and a few parameters.
+Rone handles that request shape. Define questions once in a preset, choose an
+endpoint profile, then send the input you want to evaluate. The request stays
+inspectable with `--dry-run`; the result is readable in a terminal or
+available as JSON for scripts.
 
 ## Installation
 
@@ -37,7 +62,7 @@ Prebuilt binaries do not cover musl-based distros (Alpine), 32-bit systems
 or Windows. Building from source works anywhere Rust and its dependencies
 build; macOS and Linux are exercised in CI, other platforms are best-effort.
 
-### From a GitHub release (one-liner)
+### From a GitHub release
 
 The same command installs on every platform above — the script detects your
 system (`uname -s` / `uname -m`), downloads the matching tarball from the
@@ -50,9 +75,7 @@ default. The repository must be public on GitHub for this to work (the
 script reads it from raw.githubusercontent.com and downloads release assets
 unauthenticated):
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/oteissonniere/rone/main/scripts/install.sh | sh
-```
+The quick install command is in [Quick start](#quick-start).
 
 macOS: the download goes through `curl`, so the binary is not flagged with
 Apple's "quarantine" attribute — no Gatekeeper approval step after
@@ -654,3 +677,9 @@ MIT. See [LICENSE](LICENSE).
 
 Rone is an independent project and is not affiliated with TypeSafe,
 Cloudflare, Convai or any model author mentioned above.
+
+## Brand
+
+Rone uses forest ink `#172A24`, mist ivory `#F3F4ED` and decision lime
+`#D7F36B`. The [identity guide](Charte/Identite-Rone.md) documents the logo,
+palette and usage; the [wordmark](Charte/rone-wordmark.svg) is available as SVG.
