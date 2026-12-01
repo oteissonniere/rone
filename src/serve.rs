@@ -1583,30 +1583,21 @@ mod tests {
         );
     }
 
-    /// Full round trip against the deterministic `mock_server` binary: pinned
-    /// answers, exactly one low-confidence warning, positive measured latency.
+    /// Full round trip against the in-process mock: pinned answers, exactly one
+    /// low-confidence warning, positive measured latency.
     #[tokio::test]
     async fn api_test_against_mock_pins_answers_and_latency() {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-
-        // The test binary runs from `target/<profile>/deps/`, where
-        // `CARGO_BIN_EXE_mock_server` is not defined; the binary sits beside it.
-        let exe_path = std::env::current_exe().expect("test executable path");
-        let profile_dir = exe_path
-            .parent()
-            .expect("deps directory")
-            .parent()
-            .expect("profile directory");
-        let mut child = std::process::Command::new(profile_dir.join(if cfg!(windows) {
-            "mock_server.exe"
-        } else {
-            "mock_server"
-        }))
-        .env("RONE_MOCK_PORT", port.to_string())
-        .spawn()
-        .expect("start mock server");
+        // Serve the deterministic mock in-process on an ephemeral port, so the
+        // test has no dependence on a binary being present on disk.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock listener");
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, rone::mock::mock_router())
+                .await
+                .expect("serve mock");
+        });
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
@@ -1652,8 +1643,6 @@ mod tests {
             serde_json::json!(["answer 'needs_human': confidence 0.76 is below threshold 0.90"])
         );
         assert!(json["elapsed_ms"].as_f64().unwrap() > 0.0);
-        let _ = child.kill();
-        let _ = child.wait();
     }
 
     #[tokio::test]

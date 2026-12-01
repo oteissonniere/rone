@@ -27,8 +27,5 @@ jobs:
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Build mock server binary
-        run: cargo build --bin mock_server
-
       - name: Test
         run: cargo test
