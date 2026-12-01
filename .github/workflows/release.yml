@@ -79,10 +79,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
-          gh release create "v${version}" \
-            --title "Rone v${version}" \
-            --notes-file CHANGELOG.md \
-            dist/*/*.tar.gz*
+          if gh release view "v${version}" >/dev/null 2>&1; then
+            echo "::notice::Release v${version} already exists - uploading only assets."
+            gh release upload "v${version}" --clobber dist/*/*.tar.gz*
+          else
+            gh release create "v${version}" \
+              --title "Rone v${version}" \
+              --notes-file CHANGELOG.md \
+              dist/*/*.tar.gz*
+          fi
 
       # Bumps the homebrew-rone tap formula (without bottles yet) so that
       # `brew install oteissonniere/rone/rone` always tracks the latest release.
@@ -97,8 +102,8 @@ jobs:
             exit 0
           fi
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
-          arm_sha="$(awk '{print $1}' "dist/rone-v${version}-aarch64-apple-darwin.tar.gz.sha256")"
-          x86_sha="$(awk '{print $1}' "dist/rone-v${version}-x86_64-apple-darwin.tar.gz.sha256")"
+          arm_sha="$(awk '{print $1}' "dist/rone-aarch64-apple-darwin/rone-v${version}-aarch64-apple-darwin.tar.gz.sha256")"
+          x86_sha="$(awk '{print $1}' "dist/rone-x86_64-apple-darwin/rone-v${version}-x86_64-apple-darwin.tar.gz.sha256")"
           python3 scripts/render_formula.py "${version}" "${arm_sha}" "${x86_sha}" > tap-formula.rb
           bash scripts/update_tap.sh tap-formula.rb "Bump rone formula to v${version}"
 
