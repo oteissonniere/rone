@@ -17,6 +17,11 @@ parle à un endpoint `/v1/systemone` compatible (LM Studio, mock local…).
   `mcp`, `upgrade`.
 - `src/mcp.rs` — MCP server stdio (tools `list_presets`, `list_profiles`,
   `ask`, `batch`).
+- `src/serve.rs` — console web embarquée (`rone serve`) : dashboard,
+  éditeur de presets/profiles, lab de test ; API JSON (
+  `/api/state`, `/api/profiles`, `/api/presets`, `/api/test`, accès
+  non-loopback protégé par token) ; écritures dans le site config
+  utilisateur uniquement.
 - `src/mock.rs` / `src/bin/mock_server.rs` — mock axum déterministe de
   `/v1/systemone` (port 8123 par défaut, `RONE_MOCK_PORT`).
 - `presets/*.toml` — 6 presets livrés (triage, sentiment, intent, severity,
@@ -31,6 +36,8 @@ parle à un endpoint `/v1/systemone` compatible (LM Studio, mock local…).
 ## Commandes
 - `cargo check / test / clippy --all-targets`
 - `cargo run --bin mock_server` (+ `RONE_MOCK_PORT=<n>`)
+- `cargo run -- rone serve` — console web embarquée (écritures dans le site
+  config utilisateur uniquement, jamais dans le repo)
 - Tests intégration (`tests/`) = serveurs épinglez-leur sur le mock ;
   les assertions PINNENT des valeurs exactes (probabilités, JSON) :
   si on change un comportement attendu, on met les tests à jour EN MÊME TEMPS.

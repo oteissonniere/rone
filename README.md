@@ -605,6 +605,36 @@ answers a score on the default 1..5 scale — so both sides of a
 `--min-confidence` threshold are reachable. The integration tests in
 `tests/mock_integration.rs` pin the exact values.
 
+### Web console
+
+`rone serve` starts an embedded web console (`src/serve.rs`) backing the
+`/v1/systemone` API — a dashboard, a preset/profile editor and a test lab:
+
+```bash
+rone serve                              # http://127.0.0.1:8123
+rone serve --host 0.0.0.0 --token t     # non-loopback (token required)
+```
+
+- Binds `127.0.0.1:8123` by default; `--host` and `--port` change the bind.
+- On a non-loopback address, `--token` (or `RONE_SERVE_TOKEN`) is required;
+  without one rone refuses to start. On loopback, access is open.
+- On API routes, the token (if set) is required as `Authorization: Bearer` or
+  via the HttpOnly `rone_token` cookie set by `POST /api/login`.
+
+The console shows the active config and presets (`GET /api/state`), profiles
+(`GET /api/profiles`) and presets (`GET /api/presets`, `GET /api/presets/{name}`),
+edits profiles and presets (`POST /api/profiles`, `DELETE /api/profiles/{name}`,
+`POST /api/presets`, `DELETE /api/presets/{name}`) and runs a test request
+through the same chain as `rone ask` (`POST /api/test`, with `dry_run` and
+`latency`); results respect `min_confidence` with a `200` + warning body below
+threshold, `404` for an unknown preset, and `400`/`502` for invalid input and
+an unreachable endpoint. `POST /api/logout` clears the login cookie.
+
+Writes go to the user config location only — `~/.config/rone/rone.toml` for
+profiles and `~/.config/rone/presets/` for presets — never to the versioned
+repository files. Presets bundled with rone are read-only in the editor (a
+copy in the user directory shadows them).
+
 ## Related projects
 
 Rone is not the first tool around System One models. Related work:
