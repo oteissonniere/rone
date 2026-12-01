@@ -196,6 +196,12 @@ const INDEX_HTML: &str = r###"<!doctype html>
   .chip { display:inline-flex; align-items:center; min-height:34px; padding:6px 11px; margin:0 6px 8px 0; border:1px solid var(--line); border-radius:999px; background:#fff; color:#45564d; font:12px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace; cursor:pointer; transition:transform .16s ease,border-color .16s ease,background .16s ease; }
   .chip:hover { transform:translateY(-1px); border-color:#94a17e; }
   .chip.selected { border-color:var(--ink); background:var(--ink); color:#fff; }
+  .chip .chip-badge { margin-left:6px; padding:2px 6px; border-radius:5px; background:var(--accent); color:var(--accent-ink); font-size:10px; font-weight:650; }
+  .chip.selected .chip-badge { background:var(--ink); color:var(--accent-ink); }
+  .badge { display:inline-block; margin:0 0 8px 10px; padding:3px 9px; border-radius:6px; font:650 11px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace; letter-spacing:.04em; }
+  .badge.user { background:#dfe9d1; color:#3e5228; border:1px solid #b9caa4; }
+  .badge.bundled { background:#efece6; color:#6d6a63; border:1px solid #ddd6c9; }
+  button:disabled { opacity:.45; cursor:not-allowed; transform:none; }
   .muted { color:var(--muted); font-size:12px; }
   section > .muted { margin:12px 0 0; }
   .warn { color:var(--danger); margin-top:12px; }
@@ -265,9 +271,10 @@ const INDEX_HTML: &str = r###"<!doctype html>
 <h2>Presets</h2>
 <div id="preset-list"></div>
 <div id="preset-editor" hidden>
+  <div><span id="preset-origin" class="badge bundled"></span></div>
   <label>nom <input id="preset-name"></label>
   <textarea id="preset-source" class="editor"></textarea>
-  <p><button id="preset-save">Enregistrer</button> <button id="preset-delete">Supprimer (copy user)</button></p>
+  <p><button id="preset-save">Enregistrer</button> <button id="preset-delete" disabled>Supprimer (copy user)</button></p>
   <details><summary>Preset parsé</summary><pre id="preset-parsed"></pre></details>
   <p class="muted">Validation server-side ; écriture uniquement dans le dossier presets de l'user. Les presets livrés avec rone sont en lecture seule.</p>
 </div>
@@ -366,9 +373,25 @@ document.getElementById('profile-form').addEventListener('submit', async e => {
 });
 
 function renderPresetList(s) {
+  const copies = s.user_copies || [];
   document.getElementById('preset-list').innerHTML = s.presets.map(n =>
-    '<span class="chip' + (n === selectedPreset ? ' selected' : '') + '" onclick="selectPreset(\'' + esc(n) + '\')">' + esc(n) + '</span>'
+    '<span class="chip' + (n === selectedPreset ? ' selected' : '') + '" onclick="selectPreset(\'' + esc(n) + '\')">' + esc(n)
+      + (copies.includes(n) ? '<span class="chip-badge">user</span>' : '') + '</span>'
   ).join('');
+}
+
+function setPresetOrigin(userCopy) {
+  const badge = document.getElementById('preset-origin');
+  if (userCopy === null) {
+    badge.className = 'badge bundled';
+    badge.textContent = 'nouveau preset — sera écrit dans ~/.config/rone/presets';
+  } else {
+    badge.className = 'badge ' + (userCopy ? 'user' : 'bundled');
+    badge.textContent = userCopy
+      ? 'copy user — modifiable'
+      : 'bundé — lecture seule';
+  }
+  document.getElementById('preset-delete').disabled = userCopy !== true;
 }
 
 async function selectPreset(name) {
@@ -379,6 +402,7 @@ async function selectPreset(name) {
     document.getElementById('preset-name').value = d.name;
     document.getElementById('preset-source').value = d.source;
     document.getElementById('preset-parsed').textContent = JSON.stringify(d.preset, null, 2);
+    setPresetOrigin(d.user_copy === true);
     renderPresetList(STATE);
   } catch (e) { showErr(e.message); }
 }
@@ -389,11 +413,13 @@ function resetEditor() {
   document.getElementById('preset-name').value = '';
   document.getElementById('preset-source').value = '';
   document.getElementById('preset-parsed').textContent = '';
+  setPresetOrigin(null);
 }
 
 document.getElementById('preset-new').onclick = () => {
   resetEditor();
   document.getElementById('preset-editor').hidden = false;
+  setPresetOrigin(null);
   document.getElementById('preset-name').focus();
 };
 
@@ -500,11 +526,15 @@ fn build_state(config: Option<&Config>, presets: &[String], auth_required: bool)
             .map(|(name, p)| profile_json(name, p, c.default_profile.as_deref()))
             .collect()
     });
+    let user_copies = existing_user_preset_dir()
+        .map(|dir| preset_names_in_dir(&dir))
+        .unwrap_or_default();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "profiles": profiles,
         "default_profile": config.and_then(|c| c.default_profile.clone()),
         "presets": presets,
+        "user_copies": user_copies,
         "auth_required": auth_required,
     })
 }
@@ -553,6 +583,29 @@ fn user_preset_dir() -> Result<PathBuf> {
     let dir = home.join("rone").join("presets");
     std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
     Ok(dir)
+}
+
+/// The user preset directory as it exists right now, without creating anything:
+/// the read path must not have I/O side effects.
+fn existing_user_preset_dir() -> Option<PathBuf> {
+    let dir = config_home()?.join("rone").join("presets");
+    dir.is_dir().then_some(dir)
+}
+
+/// The preset names found in a directory (`*.toml` files), sorted.
+fn preset_names_in_dir(dir: &StdPath) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| {
+                    let stem = entry.ok()?.file_name().into_string().ok()?;
+                    stem.strip_suffix(".toml").map(String::from)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
 }
 
 /// Write a validated preset source as `<dir>/<name>.toml`.
@@ -783,21 +836,50 @@ async fn api_profiles(State(app): State<AppState>, _auth: BearerAuth) -> Json<Va
 /// `GET /api/presets`: the preset names of the live snapshot.
 async fn api_presets(State(app): State<AppState>, _auth: BearerAuth) -> Json<Value> {
     let snap = app.snap.lock().expect("snapshot lock poisoned");
-    Json(json!({"presets": snap.presets.clone()}))
+    let user_copies = existing_user_preset_dir()
+        .map(|dir| preset_names_in_dir(&dir))
+        .unwrap_or_default();
+    Json(json!({"presets": snap.presets.clone(), "user_copies": user_copies}))
 }
 
 /// The `/api/presets/{name}` payload: parsed preset plus raw TOML source,
 /// loaded live so the console edits a file that really exists on disk.
+/// A user-directory copy of `name` shadows the bundled/cwd/exe chain: the
+/// console writes there, so the editor must show the copy that actually
+/// exists. `user_copy` distinguishes the read-only bundled file from a copy
+/// the console can edit or delete.
 fn preset_payload(name: &str) -> Result<Value> {
+    preset_payload_for(name, existing_user_preset_dir().as_deref())
+}
+
+/// The [`preset_payload`] rule, split out for testing with an explicit user
+/// directory.
+fn preset_payload_for(name: &str, user_dir: Option<&StdPath>) -> Result<Value> {
     let known = list_presets()?;
     if !known.iter().any(|n| n == name) {
         bail!("preset '{name}' not found");
+    }
+    if let Some(dir) = user_dir {
+        let path = dir.join(format!("{name}.toml"));
+        if path.is_file() {
+            let source = std::fs::read_to_string(&path)
+                .with_context(|| format!("failed to read preset file {}", path.display()))?;
+            let preset = parse_preset(&source)
+                .with_context(|| format!("in preset file {}", path.display()))?;
+            return Ok(json!({
+                "name": name,
+                "preset": preset,
+                "source": source,
+                "user_copy": true,
+            }));
+        }
     }
     let (preset, source) = load_preset_with_source(name)?;
     Ok(json!({
         "name": name,
         "preset": preset,
         "source": source,
+        "user_copy": false,
     }))
 }
 
@@ -1173,8 +1255,8 @@ mod tests {
     use super::{
         AppState, DeleteOutcome, LoginBody, ProfileBody, Snapshot, StatusCode, TestBody, api_login,
         api_logout, api_presets, api_profiles, api_test, build_new_preset, cookie_token,
-        delete_user_preset, preset_payload, remove_profile, save_config_file, token_satisfied,
-        upsert_profile,
+        delete_user_preset, preset_payload, preset_payload_for, remove_profile, save_config_file,
+        token_satisfied, upsert_profile,
     };
 
     /// An in-memory server state for unit tests (no token, loopback mode).
@@ -1335,6 +1417,60 @@ mod tests {
     fn preset_payload_unknown_name_is_not_found() {
         let err = preset_payload("does-not-exist").unwrap_err().to_string();
         assert_eq!(err, "preset 'does-not-exist' not found");
+    }
+
+    /// A user-directory copy shadows the bundled/cwd chain: the editor must
+    /// show the file the console writes.
+    #[test]
+    fn preset_payload_prefers_the_user_copy() {
+        let tmp = std::env::temp_dir().join(format!("rone-preset-payload-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let shadow = "[questions.q]\ntype = \"noul\"\ninstructions = \"Is it urgent?\"";
+        std::fs::write(tmp.join("triage.toml"), shadow).unwrap();
+
+        let payload = preset_payload_for("triage", Some(&tmp)).unwrap();
+        assert_eq!(payload["user_copy"], true);
+        assert_eq!(payload["name"], "triage");
+        assert_eq!(payload["source"].as_str().unwrap(), shadow);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Without a user copy, the chain fallback (bundled/cwd) is used, marked
+    /// with `user_copy = false`.
+    #[test]
+    fn preset_payload_falls_back_without_the_user_copy() {
+        let tmp =
+            std::env::temp_dir().join(format!("rone-preset-payload-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let payload = preset_payload_for("triage", Some(&tmp)).unwrap();
+        assert_eq!(payload["user_copy"], false);
+        assert!(
+            payload["source"]
+                .as_str()
+                .unwrap()
+                .starts_with("# Example preset")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A garbage user-directory copy is rejected, not served: the disk may
+    /// hold a half-written file mid-save.
+    #[test]
+    fn preset_payload_rejects_an_unusable_user_copy() {
+        let tmp =
+            std::env::temp_dir().join(format!("rone-preset-payload-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("triage.toml"), "not \"toml\" at all").unwrap();
+
+        let err = preset_payload_for("triage", Some(&tmp))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("triage.toml"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]
