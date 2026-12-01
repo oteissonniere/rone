@@ -9,13 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `rone serve`: console web embarquée servant une page unique (dashboard de profils, presets et Test Lab) et une API JSON — `GET /api/state`, `GET /api/profiles`, `GET /api/presets`, `GET /api/presets/{name}`, `POST /api/presets`, `DELETE /api/presets/{name}`, `POST /api/profiles`, `DELETE /api/profiles/{name}`, `POST /api/test` (même chaîne que `ask`, avec dry-run et latence), `POST /api/login` (cookie HttpOnly) et `POST /api/logout`.
-- Profils et presets éditables directement depuis l'interface : l'API d'écriture cible le dossier utilisateur (`~/.config/rone`), jamais les fichiers versionnés ; les presets bundés restent en lecture seule (une copie locale les masque).
-- Identité visuelle de la console (`Charte/`, wordmark et mark SVG, thème CSS) et résultats du Test Lab en pourcentage.
+- `rone serve`: embedded web console serving a single page (profiles, presets and Test Lab dashboard) and a JSON API — `GET /api/state`, `GET /api/profiles`, `GET /api/presets`, `GET /api/presets/{name}`, `POST /api/presets`, `DELETE /api/presets/{name}`, `POST /api/profiles`, `DELETE /api/profiles/{name}`, `POST /api/test` (same chain as `ask`, with dry-run and latency), `POST /api/login` (HttpOnly cookie) and `POST /api/logout`.
+- Profiles and presets editable directly from the interface: the write API targets the user directory (`~/.config/rone`), never the versioned files; bundled presets stay read-only (a local copy masks them).
+- Console visual identity (`Charte/`, wordmark and mark SVG, CSS theme) and Test Lab results as percentages.
 
 ### Changed
 
-- Sécurité : le bind sur une adresse non-loopback exige un token (`--token` ou `RONE_SERVE_TOKEN`) ; toutes les routes `/api/*` exigent l'en-tête `Authorization: Bearer <token>` (localhost sans token).
+- Security: binding to a non-loopback address requires a token (`--token` or `RONE_SERVE_TOKEN`); all `/api/*` routes require the `Authorization: Bearer <token>` header (localhost without token).
 
 
 ## [0.3.0] - 2026-11-17
