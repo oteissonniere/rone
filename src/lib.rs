@@ -444,10 +444,15 @@ pub fn answer_confidence(answer: &Value) -> Option<f64> {
 }
 
 /// The answers whose confidence is below `min`, or missing (in preset order).
+/// Score answers carry no confidence, so they are never flagged: the
+/// threshold applies to confidence-bearing answers only.
 pub fn below_threshold(answers: &BTreeMap<String, Value>, min: f64) -> Vec<(String, Option<f64>)> {
     answers
         .iter()
         .filter_map(|(id, answer)| {
+            if answer.get("score").is_some() {
+                return None;
+            }
             let conf = answer_confidence(answer);
             match conf {
                 Some(c) if c >= min => None,
@@ -1183,6 +1188,22 @@ instructions = "A human must handle this."
         let flagged = below_threshold(&answers, 0.9);
         let ids: Vec<&str> = flagged.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, vec!["low", "noconf"]);
+    }
+
+    #[test]
+    fn below_threshold_skips_score_answers() {
+        let response = json!({
+            "answers": {
+                "department": {"choice": "a", "confidence": 0.95},
+                "severity": {"type": "score", "score": 5}
+            }
+        });
+        let answers = extract_answers(&response);
+        let flagged: Vec<String> = below_threshold(&answers, 0.9)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert!(flagged.is_empty(), "score answer is never flagged: {flagged:?}");
     }
 
     #[test]

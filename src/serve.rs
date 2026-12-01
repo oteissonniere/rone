@@ -472,7 +472,8 @@ function renderTestResult(r) {
     const conf = a.confidence != null ? a.confidence : (a.noul != null ? a.noul : a.prob);
     const pct = v => (Number(v) * 100).toFixed(1) + ' %';
     const probs = a.probabilities ? Object.entries(a.probabilities).map(([k, v]) => esc(k) + ' ' + pct(v)).join(', ') : '';
-    rows += '<tr><td>' + esc(id) + '</td><td>' + dash(a.choice) + '</td><td>' + (conf != null ? pct(conf) : '—') + '</td><td class="muted">' + probs + '</td></tr>';
+    const value = (a.score != null) ? esc('score: ' + String(a.score)) : dash(a.choice);
+    rows += '<tr><td>' + esc(id) + '</td><td>' + value + '</td><td>' + (conf != null ? pct(conf) : '—') + '</td><td class="muted">' + probs + '</td></tr>';
   }
   let html = '<p class="muted">' + esc(r.preset) + ' — modèle ' + esc(r.model) + ' — ' + r.elapsed_ms.toFixed(0) + ' ms</p>';
   html += '<table><tr><th>question</th><th>réponse</th><th>confiance</th><th>probabilités</th></tr>' + rows + '</table>';
