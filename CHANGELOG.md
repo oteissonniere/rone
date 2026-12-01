@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-01
+
+### Fixed
+
+- Web console preset editor now reads the user-directory copy of a preset (marked with a `user_copy` flag in `GET /api/presets/{name}`) instead of the bundled file: bundled presets remain read-only, and the editor shows the copy the console actually writes.
+- Homebrew tap bump step in the release workflow now points at the sidecar checksums downloaded into `dist/<artifact-name>/` and is idempotent against an already-existing release, so a new tag can publish (release + tap bump + bottles) instead of failing at the tap update.
+
 ## [0.4.0] - 2026-12-01
 
 ### Added
