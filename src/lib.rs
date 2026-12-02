@@ -1203,7 +1203,10 @@ instructions = "A human must handle this."
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        assert!(flagged.is_empty(), "score answer is never flagged: {flagged:?}");
+        assert!(
+            flagged.is_empty(),
+            "score answer is never flagged: {flagged:?}"
+        );
     }
 
     #[test]
