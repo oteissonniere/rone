@@ -173,6 +173,7 @@ jobs:
       # The brew container makes some JavaScript actions crash on state writes.
       # Use plain git + Python instead so the job stays fully shell-driven.
       - name: Fetch release sources
+        shell: bash
         run: |
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -185,6 +186,7 @@ jobs:
       - name: Download bottle artifacts
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -250,6 +252,7 @@ jobs:
       - name: Add bottle shas to the tap formula
         env:
           TAP_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+        shell: bash
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
