@@ -10,9 +10,20 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    branches: [main]
+    inputs:
+      tag:
+        description: "Tag to process, e.g. v0.4.2"
+        required: true
+        type: string
 
 permissions:
   contents: write
+  actions: write
+
+env:
+  REF_NAME: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
   build:
@@ -32,6 +43,8 @@ jobs:
             target: aarch64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF_NAME }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -59,6 +72,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF_NAME }}
 
       - name: Download artifacts
         uses: actions/download-artifact@v4
@@ -69,8 +84,8 @@ jobs:
       - name: Check tag matches Cargo.toml version
         run: |
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
-          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${version}"
+          if [ "v${version}" != "${REF_NAME}" ]; then
+            echo "::error::tag ${REF_NAME} does not match Cargo.toml version v${version}"
             exit 1
           fi
 
@@ -155,19 +170,67 @@ jobs:
     container:
       image: ghcr.io/homebrew/brew:main
     steps:
-      - uses: actions/checkout@v4
+      # The brew container makes some JavaScript actions crash on state writes.
+      # Use plain git + Python instead so the job stays fully shell-driven.
+      - name: Fetch release sources
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE"
+          git init -q
+          git remote add origin https://github.com/oteissonniere/rone.git
+          git fetch --depth 1 origin "refs/tags/${REF_NAME}^{commit}"
+          git checkout -q FETCH_HEAD
 
-      - name: Download ARM bottle artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: bottle-arm64_tahoe
-          path: bottles/arm64_tahoe
+      - name: Download bottle artifacts
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+          import zipfile
 
-      - name: Download sequoia bottle artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: bottle-sequoia
-          path: bottles/sequoia
+          run_id = os.environ["GITHUB_RUN_ID"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GITHUB_TOKEN"]
+          api = "https://api.github.com"
+
+          for name, dest in (
+              ("bottle-arm64_tahoe", "bottles/arm64_tahoe"),
+              ("bottle-sequoia", "bottles/sequoia"),
+          ):
+              req = urllib.request.Request(
+                  f"{api}/repos/{repo}/actions/runs/{run_id}/artifacts?name={name}&per_page=100",
+                  headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+              )
+              with urllib.request.urlopen(req) as resp:
+                  data = json.load(resp)
+              artifacts = data.get("artifacts", [])
+              if not artifacts:
+                  raise SystemExit(f"No artifact named {name}")
+              artifact = max(
+                  artifacts,
+                  key=lambda a: (a.get("updated_at") or "", a.get("id", 0)),
+              )
+
+              dest_abs = os.path.abspath(dest)
+              os.makedirs(dest_abs, exist_ok=True)
+              zip_path = os.path.join("/tmp", f"{name}.zip")
+              req2 = urllib.request.Request(
+                  artifact["archive_download_url"],
+                  headers={"Authorization": f"Bearer {token}"},
+              )
+              with urllib.request.urlopen(req2) as resp2:
+                  with open(zip_path, "wb") as fh:
+                      fh.write(resp2.read())
+              with zipfile.ZipFile(zip_path) as zf:
+                  zf.extractall(dest_abs)
+              os.remove(zip_path)
+              print(f"Downloaded {name} to {dest}")
+          PY
 
       # Pushes both bottles as one OCI image (tags <version>-<rebuild>) on GitHub
       # Packages; this is what `brew` downloads instead of compiling locally. The
