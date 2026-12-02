@@ -172,16 +172,15 @@ jobs:
     steps:
       # The brew container makes some JavaScript actions crash on state writes.
       # Use plain git + Python instead so the job stays fully shell-driven.
+      # The brew container does not allow writing the global git config, so
+      # fetch the tag tarball instead of using `git config --global`.
       - name: Fetch release sources
         shell: bash
         run: |
           set -euo pipefail
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          cd "$GITHUB_WORKSPACE"
-          git init -q
-          git remote add origin https://github.com/oteissonniere/rone.git
-          git fetch --depth 1 origin "refs/tags/${REF_NAME}^{commit}"
-          git checkout -q FETCH_HEAD
+          curl -sfL "https://github.com/oteissonniere/rone/archive/refs/tags/${REF_NAME}.tar.gz" \
+            -o /tmp/rone-tag.tar.gz
+          tar -xzf /tmp/rone-tag.tar.gz -C "$GITHUB_WORKSPACE" --strip-components=1
 
       - name: Download bottle artifacts
         env:
