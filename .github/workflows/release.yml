@@ -117,8 +117,8 @@ jobs:
         include:
           - os: macos-latest
             tag: arm64_tahoe
-          - os: macos-14
-            tag: sonoma
+          - os: macos-15
+            tag: sequoia
     steps:
       # Without TAP_GITHUB_TOKEN the publish job did not bump the tap formula, so
       # building bottles here would pack the previous release - fail clearly instead.
@@ -161,13 +161,13 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: bottle-arm64_tahoe
-          path: bottles/arm
+          path: bottles/arm64_tahoe
 
-      - name: Download x86 bottle artifact
+      - name: Download sequoia bottle artifact
         uses: actions/download-artifact@v4
         with:
-          name: bottle-sonoma
-          path: bottles/x86
+          name: bottle-sequoia
+          path: bottles/sequoia
 
       # Pushes both bottles as one OCI image (tags <version>-<rebuild>) on GitHub
       # Packages; this is what `brew` downloads instead of compiling locally. The
@@ -177,7 +177,9 @@ jobs:
           HOMEBREW_GITHUB_PACKAGES_USER: oteissonniere
           HOMEBREW_GITHUB_PACKAGES_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
         run: |
-          cd bottles
+          mkdir bottles-flat
+          cp bottles/*/*.bottle.json bottles-flat/
+          cd bottles-flat
           brew ruby ../scripts/upload_bottles.rb
 
       # Rewrites the tap formula with the bottle block so `brew install` finds the
@@ -190,7 +192,7 @@ jobs:
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
           arm_sha="$(curl -sfL "https://github.com/oteissonniere/rone/releases/download/v${version}/rone-v${version}-aarch64-apple-darwin.tar.gz.sha256" | awk '{print $1}')"
           x86_sha="$(curl -sfL "https://github.com/oteissonniere/rone/releases/download/v${version}/rone-v${version}-x86_64-apple-darwin.tar.gz.sha256" | awk '{print $1}')"
-          python3 scripts/render_formula.py "${version}" "${arm_sha}" "${x86_sha}" bottles/arm/*.bottle.json bottles/x86/*.bottle.json > tap-formula.rb
+          python3 scripts/render_formula.py "${version}" "${arm_sha}" "${x86_sha}" bottles/*/*.bottle.json > tap-formula.rb
           bash scripts/update_tap.sh tap-formula.rb "Add bottles to the rone v${version} formula"
 
       - name: Lint the tap formula
