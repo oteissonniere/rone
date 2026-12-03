@@ -226,7 +226,10 @@ jobs:
           HOMEBREW_GITHUB_PACKAGES_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
         run: |
           mkdir bottles-flat
-          cp bottles/*/*.bottle.json bottles-flat/
+          # GitHubPackages#build_image digests each tag's `local_filename`
+          # (the bottle tarball) from the current directory, so both the JSON
+          # files and the tarballs must be present.
+          cp bottles/*/* bottles-flat/
           cd bottles-flat
           brew ruby ../scripts/upload_bottles.rb
 
