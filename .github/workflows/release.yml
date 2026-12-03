@@ -182,18 +182,38 @@ jobs:
             -o /tmp/rone-tag.tar.gz
           tar -xzf /tmp/rone-tag.tar.gz -C /tmp/rone-src --strip-components=1
 
+      # Downloads the two bottle artifacts of this run with `gh run download`,
+      # the official way to fetch Actions artifacts (the stdlib-Ruby zip reader
+      # it replaced was broken). The workflow-level permissions give
+      # GITHUB_TOKEN actions:write, enough for its own artifacts.
       - name: Download bottle artifacts
         working-directory: /tmp/rone-src
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
-        # No Python and no system Ruby in the brew container: prepend Homebrew's
-        # portable Ruby to PATH, then stdlib Ruby pulls the files one by one
-        # from the artifact API (per-file URLs); no unzip needed.
         run: |
           set -euo pipefail
-          export PATH="$(brew --prefix)/Homebrew/Library/Homebrew/vendor/portable-ruby/current/bin:$PATH"
-          ruby scripts/download_bottles.rb
+
+          # The brew image may lack the gh CLI; in that case install the latest
+          # cli/cli release into a local dir on PATH (never /usr/local/bin).
+          if ! command -v gh >/dev/null 2>&1; then
+            echo "::warning::gh CLI missing from the brew container, bootstrapping it"
+            ver="$(curl -sfL -H "Authorization: Bearer ${GH_TOKEN}" \
+              https://api.github.com/repos/cli/cli/releases/latest \
+              | sed -n 's/.*"tag_name":"v\([0-9][0-9.]*\)".*/\1/p')"
+            ghtmp="$(mktemp -d)"
+            curl -fsSL "https://github.com/cli/cli/releases/download/v${ver}/gh_${ver}_linux_amd64.tar.gz" \
+              -o "${ghtmp}/gh.tgz"
+            tar -xzf "${ghtmp}/gh.tgz" -C "${ghtmp}"
+            chmod +x "${ghtmp}/gh_${ver}_linux_amd64/bin/gh"
+            export PATH="${ghtmp}:$PATH"
+          fi
+
+          for tag in arm64_tahoe sequoia; do
+            mkdir -p "bottles/${tag}"
+            gh run download "${GITHUB_RUN_ID}" --name "bottle-${tag}" --dir "bottles/${tag}" \
+              -R oteissonniere/rone
+          done
 
       # Pushes both bottles as one OCI image (tags <version>-<rebuild>) on GitHub
       # Packages; this is what `brew` downloads instead of compiling locally. The
