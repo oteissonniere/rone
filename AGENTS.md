@@ -28,8 +28,9 @@ parle à un endpoint `/v1/systemone` compatible (LM Studio, mock local…).
   escalation, compliance). Ordre de résolution : cwd → user config →
   dir exécutable.
 - `examples/`, `tests/` — tests d'intégration tournent contre le mock.
-- `scripts/` — `install.sh`, `release.sh [triple]`, `render_formula.py`,
-  `update_tap.sh` (PUT Contents API), `upload_bottles.rb` (GHCR bottles).
+- `scripts/` — `install.sh`, `release.sh [triple]`, `download_bottles.rb`,
+  `render_formula.rb`, `update_tap.sh` (PUT Contents API), `upload_bottles.rb`
+  (GHCR bottles).
 - `homebrew/rone.rb.tpl` — formule avec placeholders + `__BOTTLE_BLOCK__`.
 - `specs/` — specs locales, **non versionnées** (cf. `.gitignore`).
 

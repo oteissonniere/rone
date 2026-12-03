@@ -119,7 +119,7 @@ jobs:
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
           arm_sha="$(awk '{print $1}' "dist/rone-aarch64-apple-darwin/rone-v${version}-aarch64-apple-darwin.tar.gz.sha256")"
           x86_sha="$(awk '{print $1}' "dist/rone-x86_64-apple-darwin/rone-v${version}-x86_64-apple-darwin.tar.gz.sha256")"
-          python3 scripts/render_formula.py "${version}" "${arm_sha}" "${x86_sha}" > tap-formula.rb
+          ruby scripts/render_formula.rb "${version}" "${arm_sha}" "${x86_sha}" > tap-formula.rb
           bash scripts/update_tap.sh tap-formula.rb "Bump rone formula to v${version}"
 
   bottles-build:
@@ -187,52 +187,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json
-          import os
-          import urllib.request
-          import zipfile
-
-          run_id = os.environ["GITHUB_RUN_ID"]
-          repo = os.environ["GITHUB_REPOSITORY"]
-          token = os.environ["GITHUB_TOKEN"]
-          api = "https://api.github.com"
-
-          for name, dest in (
-              ("bottle-arm64_tahoe", "bottles/arm64_tahoe"),
-              ("bottle-sequoia", "bottles/sequoia"),
-          ):
-              req = urllib.request.Request(
-                  f"{api}/repos/{repo}/actions/runs/{run_id}/artifacts?name={name}&per_page=100",
-                  headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-              )
-              with urllib.request.urlopen(req) as resp:
-                  data = json.load(resp)
-              artifacts = data.get("artifacts", [])
-              if not artifacts:
-                  raise SystemExit(f"No artifact named {name}")
-              artifact = max(
-                  artifacts,
-                  key=lambda a: (a.get("updated_at") or "", a.get("id", 0)),
-              )
-
-              dest_abs = os.path.abspath(dest)
-              os.makedirs(dest_abs, exist_ok=True)
-              zip_path = os.path.join("/tmp", f"{name}.zip")
-              req2 = urllib.request.Request(
-                  artifact["archive_download_url"],
-                  headers={"Authorization": f"Bearer {token}"},
-              )
-              with urllib.request.urlopen(req2) as resp2:
-                  with open(zip_path, "wb") as fh:
-                      fh.write(resp2.read())
-              with zipfile.ZipFile(zip_path) as zf:
-                  zf.extractall(dest_abs)
-              os.remove(zip_path)
-              print(f"Downloaded {name} to {dest}")
-          PY
+        # No Python in the brew container, so stdlib Ruby pulls the files one by
+        # one from the artifact API (per-file URLs); no unzip needed.
+        run: ruby scripts/download_bottles.rb
 
       # Pushes both bottles as one OCI image (tags <version>-<rebuild>) on GitHub
       # Packages; this is what `brew` downloads instead of compiling locally. The
@@ -261,7 +218,7 @@ jobs:
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
           arm_sha="$(curl -sfL "https://github.com/oteissonniere/rone/releases/download/v${version}/rone-v${version}-aarch64-apple-darwin.tar.gz.sha256" | awk '{print $1}')"
           x86_sha="$(curl -sfL "https://github.com/oteissonniere/rone/releases/download/v${version}/rone-v${version}-x86_64-apple-darwin.tar.gz.sha256" | awk '{print $1}')"
-          python3 scripts/render_formula.py "${version}" "${arm_sha}" "${x86_sha}" bottles/*/*.bottle.json > tap-formula.rb
+          ruby scripts/render_formula.rb "${version}" "${arm_sha}" "${x86_sha}" bottles/*/*.bottle.json > tap-formula.rb
           bash scripts/update_tap.sh tap-formula.rb "Add bottles to the rone v${version} formula"
 
       - name: Lint the tap formula
