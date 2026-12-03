@@ -12,6 +12,8 @@ Dir["*.bottle.json"].sort.each do |file|
   bottles[name]["bottle"]["tags"].merge!(data["bottle"]["tags"])
 end
 
-GitHubPackages.upload_bottles(
+# `upload_bottles` is an instance method of GitHubPackages (see brew's own
+# `brew pr-upload`), not a class method - call it on a fresh instance.
+GitHubPackages.new.upload_bottles(
   bottles, keep_old: false, dry_run: false, warn_on_error: false
 )
