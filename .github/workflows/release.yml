@@ -187,9 +187,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
-        # No Python in the brew container, so stdlib Ruby pulls the files one by
-        # one from the artifact API (per-file URLs); no unzip needed.
-        run: ruby scripts/download_bottles.rb
+        # No Python and no system Ruby in the brew container: prepend Homebrew's
+        # portable Ruby to PATH, then stdlib Ruby pulls the files one by one
+        # from the artifact API (per-file URLs); no unzip needed.
+        run: |
+          set -euo pipefail
+          export PATH="$(brew --prefix)/Homebrew/Library/Homebrew/vendor/portable-ruby/current/bin:$PATH"
+          ruby scripts/download_bottles.rb
 
       # Pushes both bottles as one OCI image (tags <version>-<rebuild>) on GitHub
       # Packages; this is what `brew` downloads instead of compiling locally. The
@@ -215,6 +219,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # No system Ruby in the brew container: portable Ruby first, both for
+          # render_formula.rb and for the `ruby` calls inside update_tap.sh.
+          export PATH="$(brew --prefix)/Homebrew/Library/Homebrew/vendor/portable-ruby/current/bin:$PATH"
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
           arm_sha="$(curl -sfL "https://github.com/oteissonniere/rone/releases/download/v${version}/rone-v${version}-aarch64-apple-darwin.tar.gz.sha256" | awk '{print $1}')"
           x86_sha="$(curl -sfL "https://github.com/oteissonniere/rone/releases/download/v${version}/rone-v${version}-x86_64-apple-darwin.tar.gz.sha256" | awk '{print $1}')"
