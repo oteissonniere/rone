@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] - 2026-12-08
+
+### Fixed
+
+- Bottles are built with `--no-rebuild`, so the GHCR tag matches the formula version (`0.4.3` instead of `0.4.3-1`): `brew upgrade` no longer reports `✘ Bottle Manifest` while falling back to the tarball.
+
 ## [0.4.2] - 2026-12-02
 
 ### Fixed
