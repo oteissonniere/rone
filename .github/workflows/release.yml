@@ -156,7 +156,11 @@ jobs:
           brew install --build-bottle oteissonniere/rone/rone
           mkdir bottle
           cd bottle
-          brew bottle oteissonniere/rone/rone --json --root-url="https://ghcr.io/v2/oteissonniere/rone"
+          # --no-rebuild: the publish job already bumped the tap to this version, so
+          # brew would detect "same version upstream" and rebuild to 1, pushing the
+          # image as <version>-1 while the formula (no revision) asks brew for the
+          # plain <version> manifest tag -> "Bottle Manifest" 404 on install.
+          brew bottle oteissonniere/rone/rone --json --no-rebuild --root-url="https://ghcr.io/v2/oteissonniere/rone"
 
       - name: Upload bottle artifacts
         uses: actions/upload-artifact@v4
