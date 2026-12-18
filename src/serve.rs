@@ -1,7 +1,8 @@
 //! Embedded web server backing the `serve` subcommand (see specs/web-server.md).
 //!
 //! Serves one self-contained console page and a small JSON API:
-//! - `GET /` — dashboard (vanilla HTML/JS, embedded in this file)
+//! - `GET /` — dashboard (vanilla HTML/JS, embedded in this file; English by
+//!   default, French via the EN|FR switcher, choice kept in `localStorage`)
 //! - `GET /api/state` — rone version, configured profiles, available presets
 //! - `GET /api/profiles` — configured profiles (live snapshot)
 //! - `GET /api/presets` — preset names (live snapshot)
@@ -149,12 +150,12 @@ where
 
 /// The console page served at `/`.
 const INDEX_HTML: &str = r###"<!doctype html>
-<html lang="fr">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#f3f4ed">
-<title>Rone — console embarquée</title>
+<title data-i18n="title">Rone — embedded console</title>
 <style>
   :root { color-scheme:light; --paper:#f3f4ed; --surface:#fffefa; --ink:#172a24; --muted:#66766e; --line:#d9ded5; --accent:#d7f36b; --accent-ink:#172a24; --danger:#a63d35; --radius:14px; }
   * { box-sizing:border-box; }
@@ -217,6 +218,11 @@ const INDEX_HTML: &str = r###"<!doctype html>
   #logout { float:right; }
   details { margin-top:14px; color:var(--muted); font-size:13px; }
   summary { cursor:pointer; }
+  .topbar-right { display:flex; align-items:center; gap:14px; }
+  .lang-switch { display:inline-flex; border:1px solid var(--line); border-radius:9px; overflow:hidden; background:#fff; }
+  .lang-btn { min-height:30px; padding:4px 10px; border:0; border-radius:0; background:transparent; color:var(--muted); font:600 11px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  .lang-btn:hover { transform:none; color:var(--ink); }
+  .lang-btn[aria-pressed="true"] { background:var(--ink); color:#fff; }
   [hidden] { display:none !important; }
   @media(max-width:700px) {
     .shell { width:calc(100% - 32px); } .topbar { padding:18px 0; } .brand-meta { font-size:10px; } main { padding:32px 0 56px; }
@@ -232,62 +238,68 @@ const INDEX_HTML: &str = r###"<!doctype html>
 <body>
 <div class="shell">
 <header class="topbar">
-  <a class="brand" href="/" aria-label="Rone, accueil">
+  <a class="brand" href="/" aria-label="Rone, home" data-i18n-aria="brand_aria">
     <svg class="brand-mark" viewBox="0 0 40 40" fill="none" aria-hidden="true"><rect x="1" y="1" width="38" height="38" rx="12" fill="currentColor"/><path d="M12 29V11h8.1a5.1 5.1 0 0 1 1.5 10l6.4 8" stroke="#D7F36B" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><circle cx="27.5" cy="11.5" r="2.5" fill="#D7F36B"/></svg>
     <span class="brand-name">rone</span>
   </a>
-  <div class="brand-meta">System One · console locale</div>
+  <div class="topbar-right">
+    <div class="brand-meta" data-i18n="brand_meta">System One · local console</div>
+    <div class="lang-switch" role="group" aria-label="Language">
+      <button id="lang-en" type="button" class="lang-btn" aria-pressed="true">EN</button>
+      <button id="lang-fr" type="button" class="lang-btn" aria-pressed="false">FR</button>
+    </div>
+  </div>
 </header>
 <main>
 <div class="intro">
-  <div><h1>Console de décision <span id="version"></span></h1><p>Profils, modèles et presets au même endroit.</p></div>
-  <button id="logout" hidden>Déconnexion</button>
+  <div><h1><span data-i18n="h1">Decision console</span> <span id="version"></span></h1><p data-i18n="intro">Profiles, models and presets in one place.</p></div>
+  <button id="logout" hidden data-i18n="logout">Log out</button>
 </div>
 <p id="err" class="muted"></p>
 
 <div id="login" hidden>
-  <h2>Connexion</h2>
-  <p class="muted">Serveur protégé : saisissez le token (--token ou RONE_SERVE_TOKEN). Il sera conservé dans un cookie.</p>
+  <h2 data-i18n="login_heading">Sign in</h2>
+  <p class="muted" data-i18n="login_hint">Protected server: enter the token (--token or RONE_SERVE_TOKEN). It will be kept in a cookie.</p>
   <input id="login-token" type="password" placeholder="token">
-  <button id="login-submit">Se connecter</button>
+  <button id="login-submit" data-i18n="login_submit">Sign in</button>
 </div>
 
 <section>
-<h2>Profils</h2>
+<h2 data-i18n="profiles">Profiles</h2>
 <div id="profiles"></div>
 <form id="profile-form">
-  <label>nom <input name="name"></label>
+  <label><span data-i18n="label_name">name</span> <input name="name"></label>
   <label>base_url <input name="base_url" placeholder="http://localhost:1234/v1"></label>
   <label>model <input name="model" placeholder="laya"></label>
   <label>min_confidence <input name="min_confidence" type="number" step="0.05"></label>
   <label>timeout <input name="timeout" type="number"></label>
-  <label>api_key <input name="api_key" placeholder="plain ou env:VAR"></label>
-  <button type="submit">Ajouter / modifier</button>
+  <label><span>api_key</span> <input name="api_key" placeholder="plain or env:VAR" data-i18n-placeholder="api_key_placeholder"></label>
+  <button type="submit" data-i18n="profile_submit">Add / update</button>
 </form>
-<p class="muted">Écriture dans ~/.config/rone/rone.toml — les champs omis gardent leur valeur existante (la clé API n'est jamais effacée).</p>
+<p class="muted" data-i18n="profiles_hint">Writes go to ~/.config/rone/rone.toml — omitted fields keep their existing value (the API key is never erased).</p>
 </section>
 
 <section>
-<h2>Presets</h2>
+<h2 data-i18n="presets">Presets</h2>
 <div id="preset-list"></div>
 <div id="preset-editor" hidden>
   <div><span id="preset-origin" class="badge bundled"></span></div>
-  <label>nom <input id="preset-name"></label>
+  <label><span data-i18n="label_name">name</span> <input id="preset-name"></label>
   <textarea id="preset-source" class="editor"></textarea>
-  <p><button id="preset-save">Enregistrer</button> <button id="preset-delete" disabled>Supprimer (copy user)</button></p>
-  <details><summary>Preset parsé</summary><pre id="preset-parsed"></pre></details>
-  <p class="muted">Validation server-side ; écriture uniquement dans le dossier presets de l'user. Les presets livrés avec rone sont en lecture seule.</p>
+  <p><button id="preset-save" data-i18n="preset_save">Save</button> <button id="preset-delete" disabled data-i18n="preset_delete">Delete (user copy)</button></p>
+  <details><summary data-i18n="parsed_preset">Parsed preset</summary><pre id="preset-parsed"></pre></details>
+  <p class="muted" data-i18n="presets_hint">Server-side validation; writes only go to the user presets folder. Presets bundled with rone are read-only.</p>
 </div>
-<button id="preset-new">Nouveau preset…</button>
+<button id="preset-new" data-i18n="preset_new">New preset…</button>
 </section>
 
 <section>
-<h2>Test Lab</h2>
+<h2 data-i18n="testlab">Test Lab</h2>
 <form id="test-form">
-  <label>preset <select id="test-preset"></select></label>
-  <label>profil <select id="test-profile"><option value="">(par défaut)</option></select></label>
-  <button type="submit">Exécuter</button>
-  <label class="muted"><input id="test-dry-run" type="checkbox"> dry-run (ne pas envoyer la requête)</label>
+  <label><span data-i18n="label_preset">preset</span> <select id="test-preset"></select></label>
+  <label><span data-i18n="label_profile">profile</span> <select id="test-profile"><option value="" data-i18n="default_option">(default)</option></select></label>
+  <button type="submit" data-i18n="test_submit">Run</button>
+  <label class="muted"><input id="test-dry-run" type="checkbox"> <span data-i18n="dryrun_label">dry-run (do not send the request)</span></label>
 </form>
 <textarea id="test-text" class="editor"></textarea>
 <div id="test-result"></div>
@@ -295,6 +307,116 @@ const INDEX_HTML: &str = r###"<!doctype html>
 
 <script>
 const EXAMPLE_TEXT = 'I was billed twice for the same invoice, please refund the duplicate.';
+
+const I18N = {
+  en: {
+    title: 'Rone — embedded console',
+    brand_meta: 'System One · local console',
+    brand_aria: 'Rone, home',
+    h1: 'Decision console',
+    intro: 'Profiles, models and presets in one place.',
+    logout: 'Log out',
+    login_heading: 'Sign in',
+    login_hint: 'Protected server: enter the token (--token or RONE_SERVE_TOKEN). It will be kept in a cookie.',
+    login_submit: 'Sign in',
+    profiles: 'Profiles',
+    label_name: 'name',
+    api_key_placeholder: 'plain or env:VAR',
+    profile_submit: 'Add / update',
+    profiles_hint: 'Writes go to ~/.config/rone/rone.toml — omitted fields keep their existing value (the API key is never erased).',
+    presets: 'Presets',
+    preset_save: 'Save',
+    preset_delete: 'Delete (user copy)',
+    parsed_preset: 'Parsed preset',
+    presets_hint: 'Server-side validation; writes only go to the user presets folder. Presets bundled with rone are read-only.',
+    preset_new: 'New preset…',
+    testlab: 'Test Lab',
+    label_preset: 'preset',
+    label_profile: 'profile',
+    default_option: '(default)',
+    test_submit: 'Run',
+    dryrun_label: 'dry-run (do not send the request)',
+    th_profile: 'profile',
+    btn_default: 'default',
+    default_note: '* = default profile (',
+    badge_new: 'new preset — will be written to ~/.config/rone/presets',
+    badge_user: 'user copy — editable',
+    badge_bundled: 'bundled — read-only',
+    err_preset_name: 'preset name is required',
+    dryrun_result: 'dry-run — request built, not sent (model {model}):',
+    word_model: 'model',
+    th_question: 'question',
+    th_answer: 'answer',
+    th_confidence: 'confidence',
+    th_probabilities: 'probabilities'
+  },
+  fr: {
+    title: 'Rone — console embarquée',
+    brand_meta: 'System One · console locale',
+    brand_aria: 'Rone, accueil',
+    h1: 'Console de décision',
+    intro: 'Profils, modèles et presets au même endroit.',
+    logout: 'Déconnexion',
+    login_heading: 'Connexion',
+    login_hint: 'Serveur protégé : saisissez le token (--token ou RONE_SERVE_TOKEN). Il sera conservé dans un cookie.',
+    login_submit: 'Se connecter',
+    profiles: 'Profils',
+    label_name: 'nom',
+    api_key_placeholder: 'plain ou env:VAR',
+    profile_submit: 'Ajouter / modifier',
+    profiles_hint: 'Écriture dans ~/.config/rone/rone.toml — les champs omis gardent leur valeur existante (la clé API n\'est jamais effacée).',
+    presets: 'Presets',
+    preset_save: 'Enregistrer',
+    preset_delete: 'Supprimer (copy user)',
+    parsed_preset: 'Preset parsé',
+    presets_hint: 'Validation server-side ; écriture uniquement dans le dossier presets de l\'user. Les presets livrés avec rone sont en lecture seule.',
+    preset_new: 'Nouveau preset…',
+    testlab: 'Test Lab',
+    label_preset: 'preset',
+    label_profile: 'profil',
+    default_option: '(par défaut)',
+    test_submit: 'Exécuter',
+    dryrun_label: 'dry-run (ne pas envoyer la requête)',
+    th_profile: 'profil',
+    btn_default: 'défaut',
+    default_note: '* = profil par défaut (',
+    badge_new: 'nouveau preset — sera écrit dans ~/.config/rone/presets',
+    badge_user: 'copy user — modifiable',
+    badge_bundled: 'bundé — lecture seule',
+    err_preset_name: 'nom de preset requis',
+    dryrun_result: 'dry-run — requête construite, non envoyée (modèle {model}) :',
+    word_model: 'modèle',
+    th_question: 'question',
+    th_answer: 'réponse',
+    th_confidence: 'confiance',
+    th_probabilities: 'probabilités'
+  }
+};
+let LANG = localStorage.getItem('rone_lang') === 'fr' ? 'fr' : 'en';
+
+function t(key) { return I18N[LANG][key] || I18N.en[key] || key; }
+
+function applyLang() {
+  document.documentElement.lang = LANG;
+  document.title = t('title');
+  document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.getAttribute('data-i18n')); });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach(el => { el.placeholder = t(el.getAttribute('data-i18n-placeholder')); });
+  document.querySelectorAll('[data-i18n-aria]').forEach(el => { el.setAttribute('aria-label', t(el.getAttribute('data-i18n-aria'))); });
+  document.getElementById('lang-en').setAttribute('aria-pressed', LANG === 'en' ? 'true' : 'false');
+  document.getElementById('lang-fr').setAttribute('aria-pressed', LANG === 'fr' ? 'true' : 'false');
+}
+
+function setLang(lang) {
+  if (lang !== 'en' && lang !== 'fr') return;
+  LANG = lang;
+  localStorage.setItem('rone_lang', lang);
+  applyLang();
+  if (STATE) render();
+}
+
+document.getElementById('lang-en').onclick = () => setLang('en');
+document.getElementById('lang-fr').onclick = () => setLang('fr');
+
 let STATE = null;
 let selectedPreset = null;
 
@@ -333,16 +455,16 @@ function render() {
 }
 
 function renderProfiles(s) {
-  let html = '<table><tr><th>profil</th><th>base_url</th><th>model</th><th>min_confidence</th><th>timeout (s)</th><th></th></tr>';
+  let html = '<table><tr><th>' + t('th_profile') + '</th><th>base_url</th><th>model</th><th>min_confidence</th><th>timeout (s)</th><th></th></tr>';
   for (const p of s.profiles) {
     const mark = p.default ? ' *' : '';
     html += '<tr><td>' + esc(p.name + mark) + '</td><td>' + esc(p.base_url) + '</td><td>' + esc(p.model)
       + '</td><td>' + dash(p.min_confidence) + '</td><td>' + dash(p.timeout) + '</td>'
-      + '<td><button onclick="setDefaultProfile(\'' + esc(p.name) + '\')">défaut</button> '
+      + '<td><button onclick="setDefaultProfile(\'' + esc(p.name) + '\')">' + t('btn_default') + '</button> '
       + '<button onclick="deleteProfile(\'' + esc(p.name) + '\')">✕</button></td></tr>';
   }
   html += '</table>';
-  if (s.default_profile) html += '<p class="muted">* = profil par défaut (' + esc(s.default_profile) + ')</p>';
+  if (s.default_profile) html += '<p class="muted">' + t('default_note') + esc(s.default_profile) + ')</p>';
   document.getElementById('profiles').innerHTML = html;
 }
 
@@ -384,12 +506,10 @@ function setPresetOrigin(userCopy) {
   const badge = document.getElementById('preset-origin');
   if (userCopy === null) {
     badge.className = 'badge bundled';
-    badge.textContent = 'nouveau preset — sera écrit dans ~/.config/rone/presets';
+    badge.textContent = t('badge_new');
   } else {
     badge.className = 'badge ' + (userCopy ? 'user' : 'bundled');
-    badge.textContent = userCopy
-      ? 'copy user — modifiable'
-      : 'bundé — lecture seule';
+    badge.textContent = userCopy ? t('badge_user') : t('badge_bundled');
   }
   document.getElementById('preset-delete').disabled = userCopy !== true;
 }
@@ -426,7 +546,7 @@ document.getElementById('preset-new').onclick = () => {
 document.getElementById('preset-save').onclick = async () => {
   const name = document.getElementById('preset-name').value.trim();
   const source = document.getElementById('preset-source').value;
-  if (!name) { showErr('nom de preset requis'); return; }
+  if (!name) { showErr(t('err_preset_name')); return; }
   try { await api('/api/presets', 'POST', { name, source }); refresh(); selectPreset(name); } catch (e) { showErr(e.message); }
 };
 
@@ -443,7 +563,7 @@ function fillTestSelects(s) {
 
   const prof = document.getElementById('test-profile');
   const curp = prof.value;
-  prof.innerHTML = '<option value="">(par défaut)</option>' + s.profiles.map(p => '<option value="' + esc(p.name) + '">' + esc(p.name) + '</option>').join('');
+  prof.innerHTML = '<option value="">' + t('default_option') + '</option>' + s.profiles.map(p => '<option value="' + esc(p.name) + '">' + esc(p.name) + '</option>').join('');
   if (curp && s.profiles.some(p => p.name === curp)) prof.value = curp;
 
   const text = document.getElementById('test-text');
@@ -462,7 +582,7 @@ document.getElementById('test-form').addEventListener('submit', async e => {
 function renderTestResult(r) {
   const out = document.getElementById('test-result');
   if (r.dry_run) {
-    out.innerHTML = '<p class="muted">dry-run — requête construite, non envoyée (modèle ' + esc(r.model) + ') :</p><pre>'
+    out.innerHTML = '<p class="muted">' + t('dryrun_result').replace('{model}', esc(r.model)) + '</p><pre>'
       + esc(JSON.stringify(r.request, null, 2)) + '</pre>';
     return;
   }
@@ -475,8 +595,8 @@ function renderTestResult(r) {
     const value = (a.score != null) ? esc('score: ' + String(a.score)) : dash(a.choice);
     rows += '<tr><td>' + esc(id) + '</td><td>' + value + '</td><td>' + (conf != null ? pct(conf) : '—') + '</td><td class="muted">' + probs + '</td></tr>';
   }
-  let html = '<p class="muted">' + esc(r.preset) + ' — modèle ' + esc(r.model) + ' — ' + r.elapsed_ms.toFixed(0) + ' ms</p>';
-  html += '<table><tr><th>question</th><th>réponse</th><th>confiance</th><th>probabilités</th></tr>' + rows + '</table>';
+  let html = '<p class="muted">' + esc(r.preset) + ' — ' + t('word_model') + ' ' + esc(r.model) + ' — ' + r.elapsed_ms.toFixed(0) + ' ms</p>';
+  html += '<table><tr><th>' + t('th_question') + '</th><th>' + t('th_answer') + '</th><th>' + t('th_confidence') + '</th><th>' + t('th_probabilities') + '</th></tr>' + rows + '</table>';
   if (r.warnings && r.warnings.length) {
     html += '<ul class="warn">' + r.warnings.map(w => '<li>' + esc(w) + '</li>').join('') + '</ul>';
   }
@@ -494,6 +614,7 @@ document.getElementById('logout').onclick = async () => {
 };
 
 document.getElementById('test-text').value = EXAMPLE_TEXT;
+applyLang();
 refresh();
 </script>
 </main>
@@ -1254,10 +1375,10 @@ mod tests {
     use rone::config::{Config, DEFAULT_BASE_URL, DEFAULT_MODEL, Profile};
 
     use super::{
-        AppState, DeleteOutcome, LoginBody, ProfileBody, Snapshot, StatusCode, TestBody, api_login,
-        api_logout, api_presets, api_profiles, api_test, build_new_preset, cookie_token,
-        delete_user_preset, preset_payload, preset_payload_for, remove_profile, save_config_file,
-        token_satisfied, upsert_profile,
+        AppState, DeleteOutcome, INDEX_HTML, LoginBody, ProfileBody, Snapshot, StatusCode,
+        TestBody, api_login, api_logout, api_presets, api_profiles, api_test, build_new_preset,
+        cookie_token, delete_user_preset, preset_payload, preset_payload_for, remove_profile,
+        save_config_file, token_satisfied, upsert_profile,
     };
 
     /// An in-memory server state for unit tests (no token, loopback mode).
@@ -1808,5 +1929,26 @@ mod tests {
                 .unwrap()
                 .starts_with("failed to reach")
         );
+    }
+
+    /// The console ships in English by default and carries both language
+    /// catalogs plus the EN|FR switcher (issue #7).
+    #[test]
+    fn index_html_is_english_by_default_with_both_catalogs() {
+        assert!(INDEX_HTML.starts_with("<!doctype html>\n<html lang=\"en\">"));
+        // Static markup is English and tagged for translation.
+        assert!(INDEX_HTML.contains("data-i18n=\"h1\">Decision console<"));
+        assert!(INDEX_HTML.contains("data-i18n=\"logout\">Log out<"));
+        assert!(INDEX_HTML.contains("data-i18n-placeholder=\"api_key_placeholder\""));
+        // The switcher and both catalogs are present.
+        assert!(INDEX_HTML.contains("id=\"lang-en\""));
+        assert!(INDEX_HTML.contains("id=\"lang-fr\""));
+        assert!(INDEX_HTML.contains("const I18N = {"));
+        assert!(INDEX_HTML.contains("  en: {"));
+        assert!(INDEX_HTML.contains("  fr: {"));
+        // The choice is persisted and applied on load.
+        assert!(INDEX_HTML.contains("localStorage.getItem('rone_lang')"));
+        assert!(INDEX_HTML.contains("localStorage.setItem('rone_lang', lang)"));
+        assert!(INDEX_HTML.contains("applyLang();\nrefresh();"));
     }
 }
