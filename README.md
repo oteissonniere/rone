@@ -504,6 +504,12 @@ How it works:
   result flagged with `isError: true` plus a readable message, so an agent can
   react to them.
 
+The same four tools are also served over Streamable HTTP by the web console:
+`rone serve` exposes `POST /mcp` (stateless, one JSON-RPC message per request,
+Bearer token when one is configured), so an agent can talk to a running rone
+without launching a process per client — see [Web
+console](#web-console) and [With Docker](#with-docker).
+
 Four tools are exposed:
 
 | Tool | Required arguments | Optional arguments |
@@ -613,13 +619,20 @@ answers a score on the default 1..5 scale — so both sides of a
 ```bash
 rone serve                              # http://127.0.0.1:8123
 rone serve --host 0.0.0.0 --token t     # non-loopback (token required)
+RONE_SERVE_HOST=0.0.0.0 RONE_SERVE_PORT=9000 rone serve   # same via environment
 ```
 
-- Binds `127.0.0.1:8123` by default; `--host` and `--port` change the bind.
+- Binds `127.0.0.1:8123` by default; `--host` and `--port` change the bind
+  (`RONE_SERVE_HOST` and `RONE_SERVE_PORT` do the same from the environment).
 - On a non-loopback address, `--token` (or `RONE_SERVE_TOKEN`) is required;
   without one rone refuses to start. On loopback, access is open.
-- On API routes, the token (if set) is required as `Authorization: Bearer` or
-  via the HttpOnly `rone_token` cookie set by `POST /api/login`.
+- On API routes and the MCP endpoint, the token (if set) is required as
+  `Authorization: Bearer` or, for the dashboard, via the HttpOnly `rone_token`
+  cookie set by `POST /api/login`.
+- The console also serves the MCP server over Streamable HTTP at `POST /mcp`
+  (see [MCP server](#mcp-server) below): the same four tools, stateless, one
+  JSON-RPC message per request. `GET /mcp` answers `405` and `DELETE /mcp` is
+  a no-op `200` — no sessions are kept.
 
 The console shows the active config and presets (`GET /api/state`), profiles
 (`GET /api/profiles`) and presets (`GET /api/presets`, `GET /api/presets/{name}`),
@@ -634,6 +647,40 @@ Writes go to the user config location only — `~/.config/rone/rone.toml` for
 profiles and `~/.config/rone/presets/` for presets — never to the versioned
 repository files. Presets bundled with rone are read-only in the editor (a
 copy in the user directory shadows them).
+
+### With Docker
+
+The same console and MCP endpoint run in a single container — no Rust
+toolchain needed on the host:
+
+```bash
+export RONE_SERVE_TOKEN=change-me       # mandatory: the 0.0.0.0 bind requires a token
+docker compose up -d --build
+```
+
+- Dashboard: `http://localhost:8123`; MCP endpoint: `http://localhost:8123/mcp`.
+- The user config site is mounted from `~/.config/rone` (override the source
+  directory with `RONE_CONFIG_DIR`), so profiles and presets you edit in the
+  console survive container restarts. The container runs as a non-root user
+  with uid 1000; on Linux hosts give the directory to it:
+  `sudo chown -R 1000:1000 ~/.config/rone`.
+- A multi-arch image (linux/amd64, linux/arm64) is published on every release
+  at `ghcr.io/oteissonniere/rone:<version>` and `ghcr.io/oteissonniere/rone:latest`.
+
+MCP clients connect to the container over Streamable HTTP, authenticated with
+the same Bearer token:
+
+```json
+{
+  "mcpServers": {
+    "rone": {
+      "type": "streamable-http",
+      "url": "http://localhost:8123/mcp",
+      "headers": { "Authorization": "Bearer change-me" }
+    }
+  }
+}
+```
 
 ## Related projects
 
@@ -677,7 +724,10 @@ cd dist && shasum -a 256 -c rone-v0.1.0-aarch64-apple-darwin.tar.gz.sha256
 On GitHub, pushing a tag matching the Cargo.toml version (`git push origin
 v0.1.0`) triggers `.github/workflows/release.yml`, which builds every
 supported target — macOS arm64/x86_64 and Linux x86_64/arm64 — and publishes
-a GitHub Release with each tarball plus its `.sha256` sidecar as assets.
+a GitHub Release with each tarball plus its `.sha256` sidecar as assets. The
+same workflow builds the Docker image natively for linux/amd64 and
+linux/arm64 and publishes the multi-arch manifest to
+`ghcr.io/oteissonniere/rone`.
 
 ## Contributing
 
