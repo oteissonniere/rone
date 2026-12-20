@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.3] - 2026-12-20
+
+### Added
+
+- Score answers are now rendered with the preset's criteria level label instead of the raw level index. A single `score` answer displays the level name (e.g. `score: Critical`), and a probability distribution over the levels keys each probability with its level name; both fall back to the raw value when no label is available. This applies to `ask`, `batch`, `eval`, the MCP `ask` and `batch` tools and the web console test lab (issue #15).
+- `rone::score_levels` and `rone::level_label` are new public helpers: the first returns a preset's ordered score levels keyed by question id, the second the display label of a level (the text before the first `:`).
+
 ## [0.6.2] - 2026-12-20
 
 ### Fixed
