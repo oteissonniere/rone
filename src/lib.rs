@@ -53,6 +53,11 @@ pub struct QuestionDef {
     /// questions. Options without a description use their own name.
     #[serde(default)]
     pub criteria: BTreeMap<String, String>,
+    /// Ordered scale levels for `score` questions, from the low end to the
+    /// high end. Sent as the `criteria` array; the endpoint accepts 2 to 10
+    /// levels, which [`validate`] enforces before sending.
+    #[serde(default)]
+    pub levels: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
@@ -301,6 +306,13 @@ pub fn validate(preset: &Preset) -> Result<()> {
                 );
             }
         }
+        if q.kind == QuestionType::Score && !(2..=10).contains(&q.levels.len()) {
+            bail!(
+                "question '{id}': a score question needs 2 to 10 criteria levels, \
+                 found {}",
+                q.levels.len()
+            );
+        }
     }
     Ok(())
 }
@@ -414,6 +426,11 @@ pub fn build_request(
                 criteria.insert(opt.clone(), json!(description));
             }
             qval["criteria"] = Value::Object(criteria);
+        } else if q.kind == QuestionType::Score {
+            // The endpoint expects `criteria` as an ordered array of level
+            // descriptions, from the low end to the high end of the scale.
+            let levels: Vec<Value> = q.levels.iter().map(|level| json!(level)).collect();
+            qval["criteria"] = Value::Array(levels);
         }
         questions.insert(id.clone(), qval);
     }
@@ -530,7 +547,8 @@ pub fn render_answers(
             let value = format!("{:>8.2}%", prob * 100.0);
             out.push_str(&format!("  yes: {}\n", colors.magnitude(&value, prob)));
         } else if let Some(score) = answer.get("score").and_then(Value::as_u64) {
-            // The default scale is 1..5, so normalize against 5.
+            // A score is a level index; normalize against a nominal 5-point
+            // scale for the colour hint (the level count is not in the answer).
             let value = score.to_string();
             out.push_str(&format!(
                 "  score: {}\n",
@@ -817,6 +835,17 @@ mod tests {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            levels: vec![],
+        }
+    }
+
+    fn score_question_with_levels(levels: Vec<String>) -> QuestionDef {
+        QuestionDef {
+            kind: QuestionType::Score,
+            instructions: "Rate it.".to_string(),
+            options: vec![],
+            criteria: BTreeMap::new(),
+            levels,
         }
     }
 
@@ -996,6 +1025,20 @@ instructions = "A human must handle this."
     }
 
     #[test]
+    fn validate_requires_two_to_ten_score_levels() {
+        let mk = |n: usize| {
+            score_question_with_levels((0..n).map(|i| format!("level {i}")).collect())
+        };
+        // The endpoint needs between 2 and 10 levels; outside, the request is
+        // rejected before it is sent.
+        assert!(validate(&preset_of(vec![("a", mk(0))])).is_err());
+        assert!(validate(&preset_of(vec![("a", mk(1))])).is_err());
+        assert!(validate(&preset_of(vec![("a", mk(2))])).is_ok());
+        assert!(validate(&preset_of(vec![("a", mk(10))])).is_ok());
+        assert!(validate(&preset_of(vec![("a", mk(11))])).is_err());
+    }
+
+    #[test]
     fn build_request_sends_model_state_and_questions() {
         let preset = preset_of(vec![
             (
@@ -1035,6 +1078,19 @@ instructions = "A human must handle this."
         assert_eq!(dept["criteria"]["billing"], "billing issues");
         // ...an undescribed option falls back to its own name.
         assert_eq!(dept["criteria"]["technical"], "technical");
+    }
+
+    #[test]
+    fn build_request_sends_score_criteria_as_array() {
+        let q = score_question_with_levels(vec!["minor".into(), "critical".into()]);
+        let preset = preset_of(vec![("severity", q)]);
+        let req = build_request("laya", "text", &preset, &BTreeMap::new()).unwrap();
+        // A score sends `criteria` as an ordered array of level descriptions,
+        // low end first — not the option object a choice uses.
+        assert_eq!(
+            req["questions"]["severity"]["criteria"],
+            json!(["minor", "critical"])
+        );
     }
 
     #[test]
@@ -1267,6 +1323,7 @@ instructions = "A human must handle this."
                     instructions: "Route this to {{dept}}.".to_string(),
                     options: vec!["billing".to_string(), "technical".to_string()],
                     criteria: BTreeMap::new(),
+                    levels: vec![],
                 },
             )]),
         };

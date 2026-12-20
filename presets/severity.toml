@@ -1,9 +1,18 @@
 # Severity triage: rate the input, then decide on human handling.
-# The `score` question exercises the score answer type (1..5 scale).
+# The `score` question rates severity on an ordered scale; the levels are sent
+# as the `criteria` array (the endpoint accepts 2 to 10 levels). The answer is
+# the index of the chosen level, counted from 0.
 
 [questions.severity]
 type = "score"
 instructions = "Rate the severity of this input from 1 (minor) to 5 (critical)."
+levels = [
+    "Minor: cosmetic issue, no functional impact",
+    "Moderate: feature degraded, but a workaround exists",
+    "Serious: feature broken, no workaround",
+    "Severe: major functionality impaired",
+    "Critical: blocking issue, outage or data loss",
+]
 
 [questions.needs_human]
 type = "noul"

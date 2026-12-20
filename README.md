@@ -266,7 +266,7 @@ System One models answer constrained questions in a single forward pass, with
 no text generation. Questions come in three types:
 
 - `choice`: pick exactly one option from a list
-- `score`: rate something on a scale
+- `score`: rate something on an ordered scale of levels
 - `noul`: a yes/no probability
 
 Most implementations follow the request shape popularised by TypeSafe's Jev
@@ -293,8 +293,10 @@ A raw request looks roughly like this:
 }
 ```
 
-> Note: the endpoint expects `criteria` to be an **object** (option →
-> description), not an array. This was verified against a live server.
+> Note: `criteria` depends on the question type. A `choice` question sends an
+> **object** (option → description); a `score` question sends an **ordered
+> array** of level descriptions, from the low end to the high end of the scale
+> (2 to 10 levels). This was verified against a live server.
 
 The response is keyed by question id, with the shape below (verified against a
 live endpoint):
@@ -365,10 +367,12 @@ live endpoint):
   same question, deduplicated); conflicting definitions are a clear error.
 - **Option descriptions**: an optional `criteria` table in a preset
   describes each `choice` option; without one, the option name is its own
-  description.
+  description. A `score` question instead carries an ordered `levels` list
+  (2 to 10 entries) describing the scale from low to high.
 - **Parametrizable input**: text from `--text`, `--file`, or stdin.
-- **Request building**: sends a `/v1/systemone` request with `criteria` as an
-  object (option → description), as the endpoint expects.
+- **Request building**: sends a `/v1/systemone` request with `criteria` shaped
+  per question type — an object (option → description) for `choice`, an ordered
+  array of levels for `score` — as the endpoint expects.
 - **Readable output**: a probability table (`*` marks the chosen option) and a
   `--json` mode for scripts. Text output is colored on a terminal (bold ids,
   green/yellow/red magnitudes); piping disables colors, `--no-color` forces
@@ -377,8 +381,8 @@ live endpoint):
   under the answer table (`elapsed: 842 ms`, seconds above 1 s); in batch
   mode one line per input plus a `total:` line for the whole run.
 - **Validation**: rejects empty `choice` option lists and criteria entries
-  for unknown options, and warns when a single `choice` question has many
-  options.
+  for unknown options, requires 2 to 10 levels for a `score` question, and
+  warns when a single `choice` question has many options.
 - **Confidence threshold**: `--min-confidence` accepts answers only when the
   model is confident enough; below the threshold it warns and exits with
   code 3, so scripts can act conditionally.
@@ -451,6 +455,15 @@ sales = "sales issues"
 [questions.needs_human]
 type = "noul"
 instructions = "A human must handle this."
+```
+
+```toml
+# presets/severity.toml — a `score` question carries an ordered scale
+[questions.severity]
+type = "score"
+instructions = "Rate the severity from 1 (minor) to 5 (critical)."
+# ordered levels, sent as the `criteria` array (2 to 10 levels)
+levels = ["Minor", "Moderate", "Serious", "Severe", "Critical"]
 ```
 
 ```bash
@@ -683,8 +696,8 @@ rone eval --preset triage --file examples/evals/triage.json \
 Answers are a pure function of the input: the same state and questions always
 produce the same answers. `choice` answers carry a confidence between 0.85
 and 0.99, `noul` answers a probability between 0.10 and 0.899, and `score`
-answers a score on the default 1..5 scale — so both sides of a
-`--min-confidence` threshold are reachable. The integration tests in
+answers the index of one of the question's `criteria` levels (counted from 0) —
+so both sides of a `--min-confidence` threshold are reachable. The integration tests in
 `tests/mock_integration.rs` pin the exact values.
 
 ### Web console

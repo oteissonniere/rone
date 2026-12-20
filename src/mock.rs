@@ -29,7 +29,7 @@ fn fnv1a(data: &[u8]) -> u64 {
 /// gets an answer shaped like what a real model returns:
 /// - `choice` → `{type, choice, confidence, probabilities}`
 /// - `noul`   → `{type, noul}`
-/// - `score`  → `{type, score}` over a default 1..5 scale
+/// - `score`  → `{type, score}` as a level index over the question's levels
 pub fn generate_answers(state: &str, questions: &BTreeMap<String, QuestionDef>) -> Value {
     let mut answers = serde_json::Map::new();
     for (id, q) in questions {
@@ -37,7 +37,7 @@ pub fn generate_answers(state: &str, questions: &BTreeMap<String, QuestionDef>) 
         let answer = match q.kind {
             QuestionType::Choice => choice_answer(q, seed),
             QuestionType::Noul => noul_answer(seed),
-            QuestionType::Score => score_answer(seed),
+            QuestionType::Score => score_answer(q, seed),
         };
         answers.insert(id.clone(), answer);
     }
@@ -86,10 +86,15 @@ fn noul_answer(seed: u64) -> Value {
     })
 }
 
-/// An integer score over the default 1..5 scale; the request carries no scale
-/// for `score` questions, so the mock assumes one.
-fn score_answer(seed: u64) -> Value {
-    let score = 1 + (seed % 5) as u32;
+/// The level index of a `score` answer: a position in `0..n-1` over the
+/// question's `criteria` levels, matching the System One contract where the
+/// score counts levels from 0. Deterministic from the seed.
+fn score_answer(q: &QuestionDef, seed: u64) -> Value {
+    let n = q.levels.len();
+    if n == 0 {
+        return json!({ "type": "score" });
+    }
+    let score = (seed % n as u64) as u32;
     json!({
         "type": "score",
         "score": score
@@ -115,8 +120,9 @@ fn bad_request(message: &str) -> ApiError {
 }
 
 /// Rebuild preset questions from the request shape
-/// `{"type", "instructions", "criteria"}`, where the `criteria` keys are the
-/// options of a choice question.
+/// `{"type", "instructions", "criteria"}`: for `choice`, `criteria` is an
+/// object whose keys are the options; for `score`, it is an ordered array of
+/// level descriptions.
 fn questions_from_request(
     questions: &serde_json::Map<String, Value>,
 ) -> Result<BTreeMap<String, QuestionDef>, ApiError> {
@@ -140,13 +146,22 @@ fn questions_from_request(
             .to_string();
         let mut options = Vec::new();
         let mut criteria = BTreeMap::new();
-        if let Some(c) = q.get("criteria").and_then(Value::as_object) {
-            for (opt, description) in c {
-                options.push(opt.clone());
-                if let Some(d) = description.as_str() {
-                    criteria.insert(opt.clone(), d.to_string());
+        let mut levels = Vec::new();
+        match q.get("criteria") {
+            // `score`: criteria is an ordered array of level descriptions.
+            Some(Value::Array(arr)) => {
+                levels = arr.iter().filter_map(Value::as_str).map(str::to_string).collect();
+            }
+            // `choice`: criteria maps each option to a description.
+            Some(Value::Object(obj)) => {
+                for (opt, description) in obj {
+                    options.push(opt.clone());
+                    if let Some(d) = description.as_str() {
+                        criteria.insert(opt.clone(), d.to_string());
+                    }
                 }
             }
+            _ => {}
         }
         out.insert(
             id.clone(),
@@ -155,6 +170,7 @@ fn questions_from_request(
                 instructions,
                 options,
                 criteria,
+                levels,
             },
         );
     }
@@ -212,6 +228,7 @@ mod tests {
             instructions: "Pick one.".to_string(),
             options: options.iter().copied().map(String::from).collect(),
             criteria: BTreeMap::new(),
+            levels: vec![],
         }
     }
 
@@ -221,6 +238,7 @@ mod tests {
             instructions: "A human must handle this.".to_string(),
             options: vec![],
             criteria: BTreeMap::new(),
+            levels: vec![],
         }
     }
 
@@ -230,6 +248,13 @@ mod tests {
             instructions: "Rate the severity.".to_string(),
             options: vec![],
             criteria: BTreeMap::new(),
+            levels: vec![
+                "minor".to_string(),
+                "moderate".to_string(),
+                "serious".to_string(),
+                "severe".to_string(),
+                "critical".to_string(),
+            ],
         }
     }
 
@@ -310,13 +335,14 @@ mod tests {
     }
 
     #[test]
-    fn score_answer_stays_on_the_default_scale() {
+    fn score_answer_stays_within_the_level_range() {
         let questions = BTreeMap::from([("q".to_string(), score_question())]);
+        let levels = 5;
         for i in 0..32 {
             let answer = generate_answers(&format!("state {i}"), &questions)["q"].clone();
             assert_eq!(answer["type"], "score");
             let score = answer["score"].as_u64().unwrap();
-            assert!((1..=5).contains(&score), "score = {score}");
+            assert!((0..levels as u64).contains(&score), "score = {score}");
         }
     }
 
@@ -350,6 +376,6 @@ mod tests {
         assert!((probs["billing"].as_f64().unwrap() - 0.0115).abs() < 1e-12);
         assert!((probs["technical"].as_f64().unwrap() - 0.0115).abs() < 1e-12);
         assert!((answers["needs_human"]["noul"].as_f64().unwrap() - 0.761).abs() < 1e-12);
-        assert_eq!(answers["severity"]["score"], 5);
+        assert_eq!(answers["severity"]["score"], 4);
     }
 }
