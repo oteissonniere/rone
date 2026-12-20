@@ -29,3 +29,53 @@ jobs:
 
       - name: Test
         run: cargo test
+
+  docker:
+    name: docker smoke (image + serve + MCP)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t rone:ci .
+
+      - name: Run container
+        run: |
+          docker run -d --name rone-ci -p 8123:8123 -e RONE_SERVE_TOKEN=ci-token rone:ci
+          for _ in $(seq 1 30); do
+            curl -fsS -o /dev/null http://127.0.0.1:8123/ && exit 0
+            sleep 1
+          done
+          echo "container did not become healthy" >&2
+          docker logs rone-ci >&2
+          exit 1
+
+      - name: Smoke checks
+        run: |
+          # Dashboard answers without a token (it is the login page).
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8123/)" = "200"
+          # MCP initialize pins the protocol version and the server name.
+          init=$(curl -fsS -X POST http://127.0.0.1:8123/mcp \
+            -H 'content-type: application/json' \
+            -H 'authorization: Bearer ci-token' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}')
+          echo "$init" | jq -e '.result.protocolVersion == "2025-06-18"'
+          echo "$init" | jq -e '.result.serverInfo.name == "rone"'
+          # tools/list pins exactly the four tools, in order.
+          tools=$(curl -fsS -X POST http://127.0.0.1:8123/mcp \
+            -H 'content-type: application/json' \
+            -H 'authorization: Bearer ci-token' \
+            -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
+          echo "$tools" | jq -e '[.result.tools[].name] == ["list_presets","list_profiles","ask","batch"]'
+          # Without the token, /mcp is refused.
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8123/mcp \
+            -H 'content-type: application/json' \
+            -d '{"jsonrpc":"2.0","id":3,"method":"tools/list"}')" = "401"
+
+      - name: Container logs
+        if: always()
+        run: docker logs rone-ci
+
+      - name: Remove container
+        if: always()
+        run: docker rm -f rone-ci

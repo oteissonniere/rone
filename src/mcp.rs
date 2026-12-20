@@ -1,9 +1,11 @@
-//! MCP (Model Context Protocol) server: expose the Rone presets as MCP tools
-//! over stdio, so an AI agent can call `list_presets`, `list_profiles`,
-//! `ask` and `batch`.
+//! MCP (Model Context Protocol) server: expose the Rone presets as MCP tools,
+//! so an AI agent can call `list_presets`, `list_profiles`, `ask` and `batch`.
 //!
-//! Transport: JSON-RPC 2.0, one message per line on stdin/stdout. All logs go
-//! to stderr so they never break the stdout protocol.
+//! Two transports share the same JSON-RPC 2.0 handling ([`handle`]):
+//! - **stdio** — `rone mcp`: one message per line on stdin/stdout. All logs go
+//!   to stderr so they never break the stdout protocol.
+//! - **Streamable HTTP** — `rone serve`: `POST /mcp` answers each request with
+//!   `application/json` (see `serve.rs`). The stdio transport is unchanged.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -55,7 +57,10 @@ pub async fn run(config: Option<&Config>) -> Result<()> {
 
 /// Handle one JSON-RPC message. Returns the response to send, or `None` for
 /// notifications (which expect no response).
-async fn handle(msg: &str, config: Option<&Config>) -> Option<Value> {
+///
+/// Shared by the stdio loop ([`run`]) and the HTTP endpoint in `serve.rs`, so
+/// both transports answer identically.
+pub(crate) async fn handle(msg: &str, config: Option<&Config>) -> Option<Value> {
     let value: Value = match serde_json::from_str(msg) {
         Ok(v) => v,
         Err(e) => {

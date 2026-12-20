@@ -194,14 +194,15 @@ enum Command {
     /// installed with it, or points to `brew upgrade` for a Homebrew install.
     Upgrade,
 
-    /// Start the embedded web server (profiles, presets, test lab).
+    /// Start the embedded web server (console, JSON API) and the MCP endpoint
+    /// on `POST /mcp` (Streamable HTTP, same tools as `rone mcp` on stdio).
     Serve {
-        /// Address to bind (default 127.0.0.1)
-        #[arg(long)]
+        /// Address to bind (default 127.0.0.1; env RONE_SERVE_HOST)
+        #[arg(long, env = "RONE_SERVE_HOST")]
         host: Option<String>,
 
-        /// TCP port to listen on (default 8123)
-        #[arg(long)]
+        /// TCP port to listen on (default 8123; env RONE_SERVE_PORT)
+        #[arg(long, env = "RONE_SERVE_PORT")]
         port: Option<u16>,
 
         /// Bearer token required when binding a non-loopback address

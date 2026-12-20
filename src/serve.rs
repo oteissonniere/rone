@@ -15,10 +15,17 @@
 //!   with optional dry-run and measured latency
 //! - `POST /api/login` — check a typed token and set the HttpOnly login cookie
 //! - `POST /api/logout` — clear that cookie
+//! - `POST /mcp` — MCP server over Streamable HTTP: the same tools as
+//!   `rone mcp` on stdio (`list_presets`, `list_profiles`, `ask`, `batch`),
+//!   one JSON-RPC message per request, answered as `application/json`
+//! - `GET /mcp` — `405`: no server-initiated stream is offered (every tool is
+//!   request/response)
+//! - `DELETE /mcp` — `200`: the server keeps no sessions, so terminating one
+//!   is a no-op
 //!
 //! Guards: binding a non-loopback address requires a token (`--token` or the
-//! `RONE_SERVE_TOKEN` environment variable); every `/api/*` route then checks
-//! the `Authorization: Bearer <token>` header. Writes always target the user
+//! `RONE_SERVE_TOKEN` environment variable); every `/api/*` and `/mcp` route
+//! then checks the `Authorization: Bearer <token>` header. Writes always target the user
 //! config location, never the versioned repository files; presets bundled
 //! with rone are read-only (a local copy shadows them instead).
 
@@ -28,11 +35,16 @@ use std::path::{Path as StdPath, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::mcp;
 use axum::{
     Router,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode, header::SET_COOKIE, request::Parts},
-    response::{Html, IntoResponse, Json},
+    http::{
+        HeaderMap, StatusCode,
+        header::{ALLOW, SET_COOKIE},
+        request::Parts,
+    },
+    response::{Html, IntoResponse, Json, Response},
     routing::{delete, get, post},
 };
 use serde::Deserialize;
@@ -906,7 +918,7 @@ pub async fn serve(host: Option<String>, port: Option<u16>, token: Option<String
         snap.config.as_ref().map_or(0, |c| c.profiles.len())
     };
     let suffix = if auth_required {
-        " — token requis sur /api/*"
+        " — token requis sur /api/* et /mcp"
     } else {
         ""
     };
@@ -916,7 +928,15 @@ pub async fn serve(host: Option<String>, port: Option<u16>, token: Option<String
         suffix,
     );
 
-    let router = Router::new()
+    axum::serve(listener, build_router(app)).await?;
+    Ok(())
+}
+
+/// The console router: dashboard, JSON API and the MCP endpoint. Every
+/// `/api/*` and `/mcp` route passes through [`BearerAuth`], which only
+/// enforces a token when one is configured.
+fn build_router(app: AppState) -> Router {
+    Router::new()
         .route("/", get(index))
         .route("/api/state", get(api_state))
         .route("/api/profiles", get(api_profiles).post(api_upsert_profile))
@@ -928,10 +948,9 @@ pub async fn serve(host: Option<String>, port: Option<u16>, token: Option<String
         .route("/api/profiles/{name}", delete(api_delete_profile))
         .route("/api/test", post(api_test))
         .route("/api/login", post(api_login))
-        .route("/api/logout", post(api_logout));
-
-    axum::serve(listener, router.with_state(app)).await?;
-    Ok(())
+        .route("/api/logout", post(api_logout))
+        .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
+        .with_state(app)
 }
 
 /// `GET /`: the embedded console page.
@@ -1205,6 +1224,71 @@ async fn api_logout() -> (StatusCode, HeaderMap, Json<Value>) {
     (StatusCode::OK, headers, Json(json!({ "ok": true })))
 }
 
+/// `POST /mcp`: the MCP server over Streamable HTTP.
+///
+/// One JSON-RPC message (or a batch, kept for 2024-11-05 clients) per request,
+/// answered as `application/json` with the same [`mcp::handle`] the stdio
+/// transport uses. Notifications get `202 Accepted` with no body; a body that
+/// is not valid JSON gets `400` with a `-32700` parse error. The server is
+/// stateless — no `Mcp-Session-Id` is issued, which the spec allows — so no
+/// session state is kept between requests.
+async fn mcp_post(State(app): State<AppState>, _auth: BearerAuth, body: String) -> Response {
+    // Snapshot the config without holding the lock across the (possibly slow)
+    // tool call: profile writes stay non-blocking while a request is in flight.
+    let config = {
+        let snap = app.snap.lock().expect("snapshot lock poisoned");
+        snap.config.clone()
+    };
+
+    let value: Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") },
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    // JSON-RPC batch: answer the requests, drop the notifications, and report
+    // `202` when nothing in the batch expects a response.
+    if let Some(items) = value.as_array() {
+        let mut responses = Vec::new();
+        for item in items {
+            if let Some(resp) = mcp::handle(&item.to_string(), config.as_ref()).await {
+                responses.push(resp);
+            }
+        }
+        if responses.is_empty() {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        return Json(Value::Array(responses)).into_response();
+    }
+
+    match mcp::handle(&body, config.as_ref()).await {
+        Some(resp) => Json(resp).into_response(),
+        // `handle` returns None only for notifications (no `id`), which the
+        // spec answers with 202 and no body.
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+/// `GET /mcp`: the spec lets a server skip the standalone SSE stream. Every
+/// tool here is request/response, so the endpoint answers `405`.
+async fn mcp_get() -> Response {
+    (StatusCode::METHOD_NOT_ALLOWED, [(ALLOW, "POST, DELETE")]).into_response()
+}
+
+/// `DELETE /mcp`: the server keeps no sessions, so terminating one is a no-op.
+async fn mcp_delete() -> StatusCode {
+    StatusCode::OK
+}
+
 /// Body of `POST /api/test`: one request through the exact same pipeline as
 /// `rone ask` — load preset, resolve profile, build request, send or not.
 #[derive(Deserialize)]
@@ -1373,6 +1457,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use rone::config::{Config, DEFAULT_BASE_URL, DEFAULT_MODEL, Profile};
+    use serde_json::Value;
 
     use super::{
         AppState, DeleteOutcome, INDEX_HTML, LoginBody, ProfileBody, Snapshot, StatusCode,
@@ -1841,12 +1926,9 @@ mod tests {
         );
     }
 
-    /// Full round trip against the in-process mock: pinned answers, exactly one
-    /// low-confidence warning, positive measured latency.
-    #[tokio::test]
-    async fn api_test_against_mock_pins_answers_and_latency() {
-        // Serve the deterministic mock in-process on an ephemeral port, so the
-        // test has no dependence on a binary being present on disk.
+    /// Serve the deterministic mock in-process on an ephemeral port and return
+    /// it, so tests have no dependence on a binary being present on disk.
+    async fn spawn_mock() -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock listener");
@@ -1856,16 +1938,76 @@ mod tests {
                 .await
                 .expect("serve mock");
         });
+        wait_for_port(port).await;
+        port
+    }
+
+    /// Wait until something accepts connections on `port` (bounded to 5 s).
+    async fn wait_for_port(port: u16) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
-                Ok(_) => break,
+                Ok(_) => return,
                 Err(_) if Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(50)).await
                 }
-                Err(_) => panic!("mock server did not start"),
+                Err(_) => panic!("test server on port {port} did not start"),
             }
         }
+    }
+
+    /// Bind the console router on an ephemeral loopback port and return its
+    /// base URL, like `serve()` does but with an injectable state.
+    async fn spawn_server(
+        config: Option<Config>,
+        presets: Vec<String>,
+        token: Option<String>,
+    ) -> String {
+        let app = AppState {
+            snap: Arc::new(Mutex::new(Snapshot { config, presets })),
+            auth_required: token.is_some(),
+            token,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, super::build_router(app))
+                .await
+                .expect("serve test router");
+        });
+        wait_for_port(port).await;
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// POST a JSON-RPC body to `/mcp`, returning the status and the parsed
+    /// body (None when the response has no JSON body, e.g. 202/200 empty).
+    async fn mcp_post_json(
+        base: &str,
+        token: Option<&str>,
+        body: &str,
+    ) -> (StatusCode, Option<Value>) {
+        let client = reqwest::Client::new();
+        let mut request = client
+            .post(format!("{base}/mcp"))
+            .header("content-type", "application/json")
+            .body(body.to_string());
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.expect("POST /mcp");
+        let status = response.status();
+        let bytes = response.bytes().await.expect("read /mcp body");
+        let value = serde_json::from_slice(&bytes).ok();
+        (status, value)
+    }
+
+    /// Full round trip against the in-process mock: pinned answers, exactly one
+    /// low-confidence warning, positive measured latency.
+    #[tokio::test]
+    async fn api_test_against_mock_pins_answers_and_latency() {
+        let port = spawn_mock().await;
 
         let config = Config {
             default_profile: Some("mock".into()),
@@ -1950,5 +2092,234 @@ mod tests {
         assert!(INDEX_HTML.contains("localStorage.getItem('rone_lang')"));
         assert!(INDEX_HTML.contains("localStorage.setItem('rone_lang', lang)"));
         assert!(INDEX_HTML.contains("applyLang();\nrefresh();"));
+    }
+
+    // -------------------------------------------------------------------
+    // MCP over Streamable HTTP (`POST /mcp`) — stateless, no sessions.
+    // -------------------------------------------------------------------
+
+    /// `initialize` echoes a supported protocol version and reports the
+    /// server info, falling back to the newest supported version otherwise.
+    #[tokio::test]
+    async fn mcp_initialize_pins_protocol_and_server_info() {
+        let base = spawn_server(None, vec!["triage".to_string()], None).await;
+
+        let (status, body) = mcp_post_json(
+            &base,
+            None,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = body.unwrap();
+        assert_eq!(body["jsonrpc"], "2.0");
+        assert_eq!(body["id"], 1);
+        assert_eq!(body["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(
+            body["result"]["capabilities"]["tools"],
+            serde_json::json!({})
+        );
+        assert_eq!(body["result"]["serverInfo"]["name"], "rone");
+
+        // An unsupported version falls back to the newest supported one.
+        let (status, body) = mcp_post_json(
+            &base,
+            None,
+            r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.unwrap()["result"]["protocolVersion"], "2025-06-18");
+    }
+
+    /// `tools/list` pins exactly the four tools, in order, with their
+    /// required arguments.
+    #[tokio::test]
+    async fn mcp_tools_list_pins_the_four_tools() {
+        let base = spawn_server(None, vec!["triage".to_string()], None).await;
+
+        let (status, body) = mcp_post_json(
+            &base,
+            None,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let tools = body.unwrap()["result"]["tools"]
+            .as_array()
+            .cloned()
+            .unwrap();
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["list_presets", "list_profiles", "ask", "batch"]);
+        assert_eq!(
+            tools[2]["inputSchema"]["required"],
+            serde_json::json!(["preset", "state"])
+        );
+        assert_eq!(
+            tools[3]["inputSchema"]["required"],
+            serde_json::json!(["preset", "states"])
+        );
+    }
+
+    /// A notification (no `id`) gets `202 Accepted` and an empty body.
+    #[tokio::test]
+    async fn mcp_notification_gets_202_and_no_body() {
+        let base = spawn_server(None, vec![], None).await;
+        let response = reqwest::Client::new()
+            .post(format!("{base}/mcp"))
+            .header("content-type", "application/json")
+            .body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .send()
+            .await
+            .expect("POST notification");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert!(response.bytes().await.unwrap().is_empty());
+    }
+
+    /// A body that is not valid JSON gets `400` with a `-32700` parse error.
+    #[tokio::test]
+    async fn mcp_invalid_json_gets_400_parse_error() {
+        let base = spawn_server(None, vec![], None).await;
+        let (status, body) = mcp_post_json(&base, None, "this is not json").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let body = body.unwrap();
+        assert_eq!(body["id"], Value::Null);
+        assert_eq!(body["error"]["code"], -32700);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Parse error:")
+        );
+    }
+
+    /// An unknown method gets the JSON-RPC `-32601` error over HTTP 200.
+    #[tokio::test]
+    async fn mcp_unknown_method_gets_minus_32601() {
+        let base = spawn_server(None, vec![], None).await;
+        let (status, body) = mcp_post_json(
+            &base,
+            None,
+            r#"{"jsonrpc":"2.0","id":9,"method":"bogus/method"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = body.unwrap();
+        assert_eq!(body["id"], 9);
+        assert_eq!(body["error"]["code"], -32601);
+        assert_eq!(body["error"]["message"], "Method not found: bogus/method");
+    }
+
+    /// With a token configured, `/mcp` demands it like every `/api/*` route:
+    /// missing or wrong → 401, correct → 200.
+    #[tokio::test]
+    async fn mcp_requires_the_token_when_one_is_configured() {
+        let base = spawn_server(None, vec!["triage".to_string()], Some("secret".to_string())).await;
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+
+        let (status, _) = mcp_post_json(&base, None, request).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _) = mcp_post_json(&base, Some("wrong"), request).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, body) = mcp_post_json(&base, Some("secret"), request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.unwrap()["result"]["tools"].is_array());
+    }
+
+    /// `GET /mcp` answers `405` (no standalone SSE stream); `DELETE /mcp` is
+    /// a no-op `200` because the server keeps no sessions.
+    #[tokio::test]
+    async fn mcp_get_is_405_and_delete_is_200() {
+        let base = spawn_server(None, vec![], None).await;
+        let client = reqwest::Client::new();
+
+        let get = client
+            .get(format!("{base}/mcp"))
+            .send()
+            .await
+            .expect("GET /mcp");
+        assert_eq!(get.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            get.headers().get("allow").and_then(|v| v.to_str().ok()),
+            Some("POST, DELETE")
+        );
+
+        let delete = client
+            .delete(format!("{base}/mcp"))
+            .send()
+            .await
+            .expect("DELETE /mcp");
+        assert_eq!(delete.status(), StatusCode::OK);
+        assert!(delete.bytes().await.unwrap().is_empty());
+    }
+
+    /// A JSON-RPC batch (2024-11-05 clients) gets one response per request;
+    /// notifications inside the batch are dropped.
+    #[tokio::test]
+    async fn mcp_batch_answers_requests_and_drops_notifications() {
+        let base = spawn_server(None, vec!["triage".to_string()], None).await;
+        let body = serde_json::json!([
+            { "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } },
+            { "jsonrpc": "2.0", "method": "notifications/initialized" },
+            { "jsonrpc": "2.0", "id": 3, "method": "ping" },
+        ]);
+        let (status, resp) = mcp_post_json(&base, None, &body.to_string()).await;
+        assert_eq!(status, StatusCode::OK);
+        let items = resp.unwrap().as_array().cloned().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["id"], 1);
+        assert_eq!(items[0]["result"]["serverInfo"]["name"], "rone");
+        assert_eq!(items[1]["id"], 3);
+        assert_eq!(items[1]["result"], serde_json::json!({}));
+    }
+
+    /// `tools/call ask` against the in-process mock: the rendered answer is
+    /// pinned, the below-threshold warning comes first, and `isError` is true.
+    #[tokio::test]
+    async fn mcp_ask_against_mock_pins_the_rendered_answer() {
+        let port = spawn_mock().await;
+
+        let config = Config {
+            default_profile: Some("mock".into()),
+            profiles: BTreeMap::from([(
+                "mock".to_string(),
+                Profile {
+                    base_url: format!("http://127.0.0.1:{port}/v1"),
+                    model: DEFAULT_MODEL.to_string(),
+                    min_confidence: Some(0.9),
+                    api_key: None,
+                    timeout: Some(5),
+                },
+            )]),
+        };
+        let base = spawn_server(Some(config), vec!["triage".to_string()], None).await;
+
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "ask",
+                "arguments": { "preset": "triage", "state": TEST_STATE, "profile": "mock" }
+            }
+        });
+        let (status, body) = mcp_post_json(&base, None, &request.to_string()).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Pinned mock values for this state: department → sales at 0.977,
+        // needs_human at 0.761 — below the 0.9 threshold, so the call is
+        // flagged and the warning is prepended.
+        let result = &body.unwrap()["result"];
+        assert_eq!(result["isError"], true);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with(
+            "warning: answer 'needs_human': confidence 0.76 is below threshold 0.90\n"
+        ));
+        assert!(text.contains("department:"));
+        assert!(text.contains("sales"));
+        assert!(text.contains("97.70%"));
+        assert!(text.contains("76.10%"));
     }
 }

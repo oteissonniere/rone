@@ -14,14 +14,20 @@ parle à un endpoint `/v1/systemone` compatible (LM Studio, mock local…).
   `api_key` (lit ou `env:VAR`), `timeout`) ; recherche de la config :
   `--config` > `./rone.toml` > `~/.config/rone/rone.toml` (> XDG).
 - `src/main.rs` — clap : sous-commandes `ask`, `batch`, `eval`, `models`,
-  `mcp`, `upgrade`.
-- `src/mcp.rs` — MCP server stdio (tools `list_presets`, `list_profiles`,
-  `ask`, `batch`).
+  `mcp`, `serve`, `upgrade` ; `serve` lit `RONE_SERVE_HOST`/`RONE_SERVE_PORT`
+  (et `RONE_SERVE_TOKEN`).
+- `src/mcp.rs` — MCP server (tools `list_presets`, `list_profiles`, `ask`,
+  `batch`) : transport stdio (`rone mcp`) et Streamable HTTP (`rone serve`,
+  `POST /mcp`) partagent le même handler `handle()`.
 - `src/serve.rs` — console web embarquée (`rone serve`) : dashboard,
   éditeur de presets/profiles, lab de test ; API JSON (
   `/api/state`, `/api/profiles`, `/api/presets`, `/api/test`, accès
-  non-loopback protégé par token) ; écritures dans le site config
-  utilisateur uniquement.
+  non-loopback protégé par token) + endpoint MCP `POST /mcp` ; écritures dans
+  le site config utilisateur uniquement.
+- `Dockerfile` / `docker-compose.yml` — image multi-arch (rust builder →
+  debian slim, user uid 1000) exposant dashboard + `/mcp` sur 8123 ;
+  `RONE_SERVE_TOKEN` obligatoire (bind 0.0.0.0) ; volume
+  `${RONE_CONFIG_DIR:-$HOME/.config/rone}` monté dans `/home/rone/.config/rone`.
 - `src/mock.rs` / `src/bin/mock_server.rs` — mock axum déterministe de
   `/v1/systemone` (port 8123 par défaut, `RONE_MOCK_PORT`).
 - `presets/*.toml` — 6 presets livrés (triage, sentiment, intent, severity,
@@ -39,6 +45,9 @@ parle à un endpoint `/v1/systemone` compatible (LM Studio, mock local…).
 - `cargo run --bin mock_server` (+ `RONE_MOCK_PORT=<n>`)
 - `cargo run -- rone serve` — console web embarquée (écritures dans le site
   config utilisateur uniquement, jamais dans le repo)
+- `docker compose up -d --build` (+ `RONE_SERVE_TOKEN` exporté) — même console
+  + MCP HTTP en conteneur ; smoke docker aussi en CI (job `docker` de ci.yml)
+  et image GHCR multi-arch poussée par release.yml
 - Tests intégration (`tests/`) = serveurs épinglez-leur sur le mock ;
   les assertions PINNENT des valeurs exactes (probabilités, JSON) :
   si on change un comportement attendu, on met les tests à jour EN MÊME TEMPS.
