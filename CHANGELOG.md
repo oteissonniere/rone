@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-20
+
+### Added
+
+- `rone serve`: the MCP server is now reachable over Streamable HTTP at `POST /mcp`, alongside the existing stdio transport. It handles `initialize`, `tools/list`, `tools/call`, `ping`, notifications and JSON batches; it is stateless (no `Mcp-Session-Id`) and protected by the same Bearer token as the rest of the API. `GET /mcp` returns `405` (`Allow: POST, DELETE`) and `DELETE /mcp` is a no-op. Stdio MCP behaviour is unchanged (issue #8).
+- Docker deployment: a multi-stage, non-root container image (serving the web console and the HTTP MCP endpoint on port 8123, with a curl-based healthcheck) plus a `docker-compose.yml` that mounts the user config directory and requires `RONE_SERVE_TOKEN`. Releases now also publish a multi-arch image (`linux/amd64` + `linux/arm64`) to `ghcr.io/oteissonniere/rone`, tagged `vX.Y.Z` and `latest` (issue #8).
+
 ## [0.5.0] - 2026-12-18
 
 ### Added
