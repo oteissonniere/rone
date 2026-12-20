@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-20
+
+### Added
+
+- Docker installation procedure in the README (`## Installation` → `### With Docker`): prerequisites, `.env` setup from the new `.env.example` template, `docker compose up -d --build`, the no-build GHCR `docker run` path, verification, the uid-1000 `chown` for the mounted config volume, and the MCP-client streamable-http configuration. A `.env.example` template (`RONE_SERVE_TOKEN`, optional `RONE_CONFIG_DIR`) is now shipped and `.env` is git-ignored (issue #11).
+
 ## [0.6.0] - 2026-12-20
 
 ### Added
