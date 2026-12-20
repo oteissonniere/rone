@@ -150,7 +150,11 @@ fn questions_from_request(
         match q.get("criteria") {
             // `score`: criteria is an ordered array of level descriptions.
             Some(Value::Array(arr)) => {
-                levels = arr.iter().filter_map(Value::as_str).map(str::to_string).collect();
+                levels = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
             }
             // `choice`: criteria maps each option to a description.
             Some(Value::Object(obj)) => {

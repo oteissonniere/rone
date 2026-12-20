@@ -1026,9 +1026,8 @@ instructions = "A human must handle this."
 
     #[test]
     fn validate_requires_two_to_ten_score_levels() {
-        let mk = |n: usize| {
-            score_question_with_levels((0..n).map(|i| format!("level {i}")).collect())
-        };
+        let mk =
+            |n: usize| score_question_with_levels((0..n).map(|i| format!("level {i}")).collect());
         // The endpoint needs between 2 and 10 levels; outside, the request is
         // rejected before it is sent.
         assert!(validate(&preset_of(vec![("a", mk(0))])).is_err());
