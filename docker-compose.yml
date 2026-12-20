@@ -1,6 +1,6 @@
 # Rone web console + MCP endpoint (POST /mcp) in one container.
 #
-#   export RONE_SERVE_TOKEN=change-me    # mandatory: a 0.0.0.0 bind requires a token
+#   cp .env.example .env    # or: export RONE_SERVE_TOKEN=change-me (mandatory)
 #   docker compose up -d --build
 #
 # Dashboard:  http://localhost:8123

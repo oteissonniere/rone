@@ -3,5 +3,6 @@
 .codegraph/
 .DS_Store
 rone.toml
+.env
 
 /specs/
