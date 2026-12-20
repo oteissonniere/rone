@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-12-20
+
+### Fixed
+
+- `score` questions now send their scale, fixing the `422 Unprocessable Entity ... needs 1 to 10 criteria levels` error returned by a real `/v1/systemone` server. A preset `score` question can declare an ordered `levels` list (2 to 10 entries), sent as the `criteria` array the endpoint expects; previously no criteria was sent for `score`. The bundled `severity` preset ships 5 ordered levels, and `validate` rejects a `score` question outside the 2–10 level bound before anything is sent.
+
+### Changed
+
+- The mock server answers a `score` question with the index of a `criteria` level, counted from 0, matching the System One contract; the integration-test pins are updated accordingly.
+
 ## [0.6.1] - 2026-12-20
 
 ### Added
