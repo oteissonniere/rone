@@ -94,7 +94,7 @@ Options — pin an exact version instead of latest, or preview without
 installing:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/oteissonniere/rone/main/scripts/install.sh | sh -s -- 0.2.0       # install v0.2.0 exactly
+curl -fsSL https://raw.githubusercontent.com/oteissonniere/rone/main/scripts/install.sh | sh -s -- 0.6.1       # install v0.6.1 exactly
 curl -fsSL https://raw.githubusercontent.com/oteissonniere/rone/main/scripts/install.sh | sh -s -- --dry-run   # show what would be done, then exit
 ```
 
@@ -164,10 +164,25 @@ host directory mounted as the container's config site (defaults to
   in the console survive restarts. The container runs as a non-root user with
   uid 1000; on Linux hosts give the directory to it:
   `sudo chown -R 1000:1000 ~/.config/rone`.
+- Reaching your inference server: inside the container `localhost` is the
+  container itself, not your host. Without a `rone.toml` rone falls back to its
+  built-in default `http://localhost:1234/v1` (model `laya`), which will not
+  reach an LM Studio (or any `/v1/systemone` server) running on the host. Point
+  the mounted `rone.toml` at the host's real address — e.g.
+  `base_url = "http://192.168.1.50:1234/v1"` — or, on Linux, use
+  `host.docker.internal` and add to the service:
+  `extra_hosts: ["host.docker.internal:host-gateway"]`.
+- API keys: a profile's `api_key = "env:VAR"` resolves the variable inside the
+  container, not in your host shell. Pass it through — with `docker run` use
+  `-e RONE_API_KEY`; with compose add
+  `environment: ["RONE_API_KEY=${RONE_API_KEY}"]` and define `RONE_API_KEY` in
+  `.env` (compose reads `.env` only for `${VAR}` substitution in the compose
+  file, it does not forward every host variable).
 
 To run the published image instead of building — a multi-arch image
-(`linux/amd64`, `linux/arm64`) is released at
-`ghcr.io/oteissonniere/rone:<version>` and `ghcr.io/oteissonniere/rone:latest`:
+(`linux/amd64`, `linux/arm64`) is released at `ghcr.io/oteissonniere/rone:latest`
+and `ghcr.io/oteissonniere/rone:<version>`. The image version tag carries **no
+`v` prefix** — it is `0.6.1` where the git tag is `v0.6.1`:
 
 ```bash
 docker run -d --name rone -p 8123:8123 \
@@ -209,9 +224,14 @@ does the right thing:
   ```bash
   brew upgrade rone
   ```
+- **Docker** — `rone upgrade` does not run inside the container; update the
+  image instead. With the compose file in this repo (which builds from source),
+  `git pull && docker compose up -d --build` rebuilds on the new code. When
+  running the published image, `docker pull ghcr.io/oteissonniere/rone:latest`
+  and recreate the container — or let Watchtower update it automatically.
 
-Without the subcommand: re-run the one-liner from above (script install) or
-`brew upgrade rone` (Homebrew).
+Without the subcommand: re-run the one-liner from above (script install), run
+`brew upgrade rone` (Homebrew), or update the image as above (Docker).
 
 ### Uninstall
 
@@ -221,7 +241,7 @@ API keys and personal presets in `~/.config/rone/` are untouched:
 
 ```bash
 rm ~/.local/bin/rone                 # remove the symlink
-rm -rf ~/.local/share/rone/v0.2.0    # remove one version (adjust the name)
+rm -rf ~/.local/share/rone/v0.6.1    # remove one version (adjust the name)
 # or everything installed by rone:
 rm -rf ~/.local/share/rone
 ```
@@ -642,6 +662,10 @@ exercised without an inference server:
 cargo run --bin mock_server              # http://127.0.0.1:8123
 RONE_MOCK_PORT=9000 cargo run --bin mock_server   # another port
 ```
+
+The mock listens on `8123` by default — the same port `rone serve` uses. If you
+run both at once, move one: `RONE_MOCK_PORT=9000` for the mock or
+`RONE_SERVE_PORT=9000` for the console.
 
 Then point the CLI at it:
 
