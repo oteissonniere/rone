@@ -139,6 +139,58 @@ or build it in place:
 cargo build --release      # binary in target/release/rone
 ```
 
+### With Docker
+
+Run rone's web console and MCP endpoint in a single container — no Rust
+toolchain on the host. You need Docker Engine and Docker Compose v2
+(`docker compose`). From a checkout of this repo, the container binds
+`0.0.0.0`, so a token is **mandatory**; Docker Compose reads a `.env` file
+next to the compose file automatically:
+
+```bash
+cp .env.example .env       # then edit RONE_SERVE_TOKEN in .env
+docker compose up -d --build
+```
+
+`RONE_SERVE_TOKEN` is required; `RONE_CONFIG_DIR` is optional and points at the
+host directory mounted as the container's config site (defaults to
+`~/.config/rone`). To skip `.env`, export the variable instead:
+`export RONE_SERVE_TOKEN=change-me`.
+
+- Dashboard: `http://localhost:8123`; MCP endpoint: `http://localhost:8123/mcp`
+  (Streamable HTTP). `docker compose ps` shows the container as `healthy`.
+- Config persists: the user config site is mounted from `~/.config/rone` (set
+  `RONE_CONFIG_DIR` to use another directory), so profiles and presets you edit
+  in the console survive restarts. The container runs as a non-root user with
+  uid 1000; on Linux hosts give the directory to it:
+  `sudo chown -R 1000:1000 ~/.config/rone`.
+
+To run the published image instead of building — a multi-arch image
+(`linux/amd64`, `linux/arm64`) is released at
+`ghcr.io/oteissonniere/rone:<version>` and `ghcr.io/oteissonniere/rone:latest`:
+
+```bash
+docker run -d --name rone -p 8123:8123 \
+  -e RONE_SERVE_HOST=0.0.0.0 -e RONE_SERVE_TOKEN=change-me \
+  -v "$HOME/.config/rone:/home/rone/.config/rone" \
+  ghcr.io/oteissonniere/rone:latest
+```
+
+MCP clients connect to the container over Streamable HTTP, authenticated with
+the same Bearer token:
+
+```json
+{
+  "mcpServers": {
+    "rone": {
+      "type": "streamable-http",
+      "url": "http://localhost:8123/mcp",
+      "headers": { "Authorization": "Bearer change-me" }
+    }
+  }
+}
+```
+
 ### Upgrading
 
 `rone upgrade` detects how rone itself was installed (it resolves the
@@ -647,40 +699,6 @@ Writes go to the user config location only — `~/.config/rone/rone.toml` for
 profiles and `~/.config/rone/presets/` for presets — never to the versioned
 repository files. Presets bundled with rone are read-only in the editor (a
 copy in the user directory shadows them).
-
-### With Docker
-
-The same console and MCP endpoint run in a single container — no Rust
-toolchain needed on the host:
-
-```bash
-export RONE_SERVE_TOKEN=change-me       # mandatory: the 0.0.0.0 bind requires a token
-docker compose up -d --build
-```
-
-- Dashboard: `http://localhost:8123`; MCP endpoint: `http://localhost:8123/mcp`.
-- The user config site is mounted from `~/.config/rone` (override the source
-  directory with `RONE_CONFIG_DIR`), so profiles and presets you edit in the
-  console survive container restarts. The container runs as a non-root user
-  with uid 1000; on Linux hosts give the directory to it:
-  `sudo chown -R 1000:1000 ~/.config/rone`.
-- A multi-arch image (linux/amd64, linux/arm64) is published on every release
-  at `ghcr.io/oteissonniere/rone:<version>` and `ghcr.io/oteissonniere/rone:latest`.
-
-MCP clients connect to the container over Streamable HTTP, authenticated with
-the same Bearer token:
-
-```json
-{
-  "mcpServers": {
-    "rone": {
-      "type": "streamable-http",
-      "url": "http://localhost:8123/mcp",
-      "headers": { "Authorization": "Bearer change-me" }
-    }
-  }
-}
-```
 
 ## Related projects
 
