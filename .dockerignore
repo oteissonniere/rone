@@ -1,0 +1,14 @@
+# Build artefacts and VCS metadata — never needed inside the image.
+target/
+dist/
+.git/
+.github/
+
+# Local, unversioned files (may hold secrets): excluded from the build context.
+rone.toml
+specs/
+.codegraph/
+.taste-skill/
+Charte/
+.vscode/
+.DS_Store

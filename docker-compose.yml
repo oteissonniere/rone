@@ -1,0 +1,23 @@
+# Rone web console + MCP endpoint (POST /mcp) in one container.
+#
+#   export RONE_SERVE_TOKEN=change-me    # mandatory: a 0.0.0.0 bind requires a token
+#   docker compose up -d --build
+#
+# Dashboard:  http://localhost:8123
+# MCP:        http://localhost:8123/mcp  (Streamable HTTP, Bearer token)
+#
+# On Linux hosts, give the mounted config directory to uid 1000 (the
+# container user): sudo chown -R 1000:1000 "${RONE_CONFIG_DIR:-$HOME/.config/rone}"
+services:
+  rone:
+    build: .
+    image: rone:local
+    ports:
+      - "8123:8123"
+    environment:
+      RONE_SERVE_HOST: 0.0.0.0
+      RONE_SERVE_TOKEN: ${RONE_SERVE_TOKEN:?set RONE_SERVE_TOKEN before starting (the 0.0.0.0 bind requires a token)}
+    volumes:
+      # Persist the user config site (~/.config/rone/rone.toml inside the container).
+      - ${RONE_CONFIG_DIR:-$HOME/.config/rone}:/home/rone/.config/rone
+    restart: unless-stopped
