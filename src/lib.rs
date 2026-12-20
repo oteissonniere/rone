@@ -513,10 +513,73 @@ fn expected_value(expected: &Value) -> Option<String> {
         .or_else(|| expected.as_u64().map(|n| n.to_string()))
 }
 
+/// The ordered `levels` of every `score` question in the preset, keyed by
+/// question id. Only score questions that declare at least one level appear,
+/// so the presence of an id marks a score question with usable labels. The
+/// renderers use this to show score answers with the preset's criterion
+/// labels instead of the raw level indices the endpoint returns.
+pub fn score_levels(preset: &Preset) -> BTreeMap<String, Vec<String>> {
+    let mut levels = BTreeMap::new();
+    for (id, question) in &preset.questions {
+        if question.kind == QuestionType::Score && !question.levels.is_empty() {
+            levels.insert(id.clone(), question.levels.clone());
+        }
+    }
+    levels
+}
+
+/// The display label of one score level: the text before the first `:` (the
+/// short criterion word, e.g. `Severe`), or the whole level when it has no
+/// `:`. This keeps score output readable while the full level text — the
+/// description sent as `criteria` — stays in the preset.
+pub fn level_label(level: &str) -> String {
+    level
+        .split_once(':')
+        .map(|(head, _)| head.trim())
+        .unwrap_or(level)
+        .to_string()
+}
+
+/// The label shown for a score answer at level `index`: the preset's level
+/// label when the question has levels covering `index`, else the raw index.
+fn score_label(levels: Option<&Vec<String>>, index: u64) -> String {
+    match levels.and_then(|levels| levels.get(index as usize)) {
+        Some(level) => level_label(level),
+        None => index.to_string(),
+    }
+}
+
+/// The label shown for a probability key that is a score level index: the
+/// preset's level label when `key` parses as an index covered by `levels`,
+/// else the key as-is (option names, non-numeric keys).
+fn prob_key_label(levels: Option<&Vec<String>>, key: &str) -> String {
+    match key.parse::<usize>() {
+        Ok(index) => match levels.and_then(|levels| levels.get(index)) {
+            Some(level) => level_label(level),
+            None => key.to_string(),
+        },
+        Err(_) => key.to_string(),
+    }
+}
+
 /// Render one set of answers as a readable table (optionally colored) or
-/// as JSON.
+/// as JSON. The preset supplies the `score` question levels so score answers
+/// show their criterion labels; pass a preset without levels to fall back to
+/// the raw indices.
 pub fn render_answers(
     answers: &BTreeMap<String, Value>,
+    preset: &Preset,
+    as_json: bool,
+    colors: ColorMode,
+) -> String {
+    render_answers_with(answers, &score_levels(preset), as_json, colors)
+}
+
+/// [`render_answers`] with the score levels already resolved, so a batch or
+/// comparison resolves them once instead of per item.
+fn render_answers_with(
+    answers: &BTreeMap<String, Value>,
+    levels: &BTreeMap<String, Vec<String>>,
     as_json: bool,
     colors: ColorMode,
 ) -> String {
@@ -528,14 +591,27 @@ pub fn render_answers(
         out.push_str(&format!("{}:\n", colors.bold(id)));
         // choice: `probabilities` map + `choice` for the picked option
         if let Some(probs) = answer.get("probabilities").and_then(Value::as_object) {
+            let qlevels = levels.get(id);
             let mut entries: Vec<(String, f64)> = probs
                 .iter()
                 .filter_map(|(k, v)| v.as_f64().map(|p| (k.clone(), p)))
                 .collect();
             entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             let chosen = answer.get("choice").and_then(Value::as_str);
-            for (name, prob) in &entries {
-                let line = format!("{name:<24} {:>7.2}%", prob * 100.0);
+            // Score level indices become their labels; option names stay as-is.
+            let mapped: Vec<(String, f64)> = entries
+                .iter()
+                .map(|(key, prob)| (prob_key_label(qlevels, key), *prob))
+                .collect();
+            // Pad to the widest label, at least the 24 columns the table uses.
+            let width = mapped
+                .iter()
+                .map(|(name, _)| name.chars().count())
+                .max()
+                .unwrap_or(0)
+                .max(24);
+            for (name, prob) in &mapped {
+                let line = format!("{name:<width$} {:>7.2}%", prob * 100.0, width = width);
                 if chosen == Some(name.as_str()) {
                     // The picked option stands out in green.
                     out.push_str(&format!("  {}\n", colors.green(&format!("*{line}"))));
@@ -547,12 +623,13 @@ pub fn render_answers(
             let value = format!("{:>8.2}%", prob * 100.0);
             out.push_str(&format!("  yes: {}\n", colors.magnitude(&value, prob)));
         } else if let Some(score) = answer.get("score").and_then(Value::as_u64) {
-            // A score is a level index; normalize against a nominal 5-point
-            // scale for the colour hint (the level count is not in the answer).
-            let value = score.to_string();
+            // Show the preset's level label when the question has levels; fall
+            // back to the raw index. The colour hint still normalizes against
+            // a nominal 5-point scale.
+            let label = score_label(levels.get(id), score);
             out.push_str(&format!(
                 "  score: {}\n",
-                colors.magnitude(&value, score as f64 / 5.0)
+                colors.magnitude(&label, score as f64 / 5.0)
             ));
         } else if let Some(prob) = answer.get("prob").and_then(Value::as_f64) {
             let value = format!("{:>8.2}%", prob * 100.0);
@@ -601,6 +678,7 @@ pub fn render_models(models: &[ModelInfo], colors: ColorMode) -> String {
 /// JSON array of `{"input", "answers"}` objects in JSON mode.
 pub fn render_batch(
     results: &[(String, BTreeMap<String, Value>, Duration)],
+    preset: &Preset,
     as_json: bool,
     colors: ColorMode,
 ) -> String {
@@ -611,6 +689,7 @@ pub fn render_batch(
             .collect();
         return serde_json::to_string_pretty(&arr).unwrap_or_default();
     }
+    let levels = score_levels(preset);
     let mut out = String::new();
     for (i, (input, answers, elapsed)) in results.iter().enumerate() {
         if i > 0 {
@@ -620,7 +699,7 @@ pub fn render_batch(
             "{}\n",
             colors.bold(&format!("#{}: {input}", i + 1))
         ));
-        out.push_str(&render_answers(answers, false, colors));
+        out.push_str(&render_answers_with(answers, &levels, false, colors));
         out.push('\n');
         out.push_str(&format!("{}\n", render_latency(*elapsed)));
     }
@@ -633,6 +712,7 @@ pub fn render_batch(
 /// `{"profile", "model", "answers"}` objects in JSON mode.
 pub fn render_comparison(
     results: &[(String, String, BTreeMap<String, Value>, Duration)],
+    preset: &Preset,
     as_json: bool,
     colors: ColorMode,
 ) -> String {
@@ -645,6 +725,7 @@ pub fn render_comparison(
             .collect();
         return serde_json::to_string_pretty(&arr).unwrap_or_default();
     }
+    let levels = score_levels(preset);
     let mut out = String::new();
     for (i, (profile, model, answers, elapsed)) in results.iter().enumerate() {
         if i > 0 {
@@ -654,7 +735,7 @@ pub fn render_comparison(
             "{}\n",
             colors.bold(&format!("--- {profile} ({model}) ---"))
         ));
-        out.push_str(&render_answers(answers, false, colors));
+        out.push_str(&render_answers_with(answers, &levels, false, colors));
         out.push('\n');
         out.push_str(&format!("{}\n", render_latency(*elapsed)));
     }
@@ -682,8 +763,14 @@ struct EvalMiss {
 
 /// Render the eval report: per-question accuracy over all cases plus the
 /// list of misses, or a JSON object with the same tallies.
-pub fn render_eval_report(results: &[EvalResult], as_json: bool, colors: ColorMode) -> String {
-    let (questions, misses) = tally_eval(results);
+pub fn render_eval_report(
+    results: &[EvalResult],
+    preset: &Preset,
+    as_json: bool,
+    colors: ColorMode,
+) -> String {
+    let levels = score_levels(preset);
+    let (questions, misses) = tally_eval(results, &levels);
     let total: usize = questions.iter().map(|(_, _, t)| *t).sum();
     let correct: usize = questions.iter().map(|(_, c, _)| *c).sum();
     if as_json {
@@ -765,7 +852,10 @@ pub fn render_eval_report(results: &[EvalResult], as_json: bool, colors: ColorMo
 
 /// Tally the eval results: per-question `(correct, total)` in question
 /// order, plus the misses in case order.
-fn tally_eval(results: &[EvalResult]) -> (Vec<(String, usize, usize)>, Vec<EvalMiss>) {
+fn tally_eval(
+    results: &[EvalResult],
+    levels: &BTreeMap<String, Vec<String>>,
+) -> (Vec<(String, usize, usize)>, Vec<EvalMiss>) {
     let mut per_question: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut misses = Vec::new();
     for (i, r) in results.iter().enumerate() {
@@ -776,12 +866,16 @@ fn tally_eval(results: &[EvalResult]) -> (Vec<(String, usize, usize)>, Vec<EvalM
             if answer_matches(answer, want) {
                 entry.0 += 1;
             } else {
+                let qlevels = levels.get(q);
                 misses.push(EvalMiss {
                     index: i + 1,
                     input: r.input.clone(),
                     question: q.clone(),
-                    expected: expected_value(want).unwrap_or_default(),
-                    got: answer_value(answer).unwrap_or_else(|| "<missing>".to_string()),
+                    expected: prob_key_label(qlevels, &expected_value(want).unwrap_or_default()),
+                    got: prob_key_label(
+                        qlevels,
+                        &answer_value(answer).unwrap_or_else(|| "<missing>".to_string()),
+                    ),
                 });
             }
         }
@@ -856,6 +950,31 @@ mod tests {
                 .map(|(id, q)| (id.to_string(), q))
                 .collect(),
         }
+    }
+
+    /// A preset with no questions: the renderers resolve no score levels, so
+    /// score answers fall back to their raw indices. Used by tests that pin
+    /// the raw-number output.
+    fn bare_preset() -> Preset {
+        Preset {
+            questions: BTreeMap::new(),
+        }
+    }
+
+    /// A preset with one `severity` score question over five labelled levels,
+    /// mirroring the shipped severity preset. Used by tests that pin the
+    /// label-rendered output.
+    fn severity_preset() -> Preset {
+        preset_of(vec![(
+            "severity",
+            score_question_with_levels(vec![
+                "Minor: cosmetic issue".to_string(),
+                "Moderate: feature degraded".to_string(),
+                "Serious: feature broken".to_string(),
+                "Severe: major functionality impaired".to_string(),
+                "Critical: blocking issue".to_string(),
+            ]),
+        )])
     }
 
     #[test]
@@ -1138,7 +1257,7 @@ instructions = "A human must handle this."
             }
         });
         let answers = extract_answers(&response);
-        let out = render_answers(&answers, false, ColorMode::off());
+        let out = render_answers(&answers, &bare_preset(), false, ColorMode::off());
         assert!(out.contains("*billing"));
         assert!(out.contains("97.00%"));
         assert!(out.find("billing").unwrap() < out.find("technical").unwrap());
@@ -1148,7 +1267,7 @@ instructions = "A human must handle this."
     fn render_answers_shows_noul_probability() {
         let response = json!({"answers": {"needs_human": {"type": "noul", "noul": 0.344}}});
         let answers = extract_answers(&response);
-        let out = render_answers(&answers, false, ColorMode::off());
+        let out = render_answers(&answers, &bare_preset(), false, ColorMode::off());
         assert!(out.contains("yes:"));
         assert!(out.contains("34.40%"));
     }
@@ -1157,11 +1276,52 @@ instructions = "A human must handle this."
     fn render_answers_shows_score_value() {
         let response = json!({"answers": {"severity": {"type": "score", "score": 4}}});
         let answers = extract_answers(&response);
-        let out = render_answers(&answers, false, ColorMode::off());
+        let out = render_answers(&answers, &bare_preset(), false, ColorMode::off());
         assert!(out.contains("severity:"));
         assert!(out.contains("score: 4"));
         // No raw JSON fallback.
         assert!(!out.contains('{'));
+    }
+
+    #[test]
+    fn render_answers_labels_score_value_with_level_name() {
+        let response = json!({"answers": {"severity": {"type": "score", "score": 4}}});
+        let answers = extract_answers(&response);
+        let out = render_answers(&answers, &severity_preset(), false, ColorMode::off());
+        // Index 4 renders as the level's label, not the raw index.
+        assert!(out.contains("score: Critical"));
+        assert!(!out.contains("score: 4"));
+    }
+
+    #[test]
+    fn render_answers_labels_score_probability_keys() {
+        let response = json!({
+            "answers": {
+                "severity": {"type": "score", "probabilities": {"0": 0.01, "4": 0.62}}
+            }
+        });
+        let answers = extract_answers(&response);
+        let out = render_answers(&answers, &severity_preset(), false, ColorMode::off());
+        // Numeric probability keys become their level labels.
+        assert!(out.contains("Minor"));
+        assert!(out.contains("Critical"));
+        assert!(out.contains("62.00%"));
+    }
+
+    #[test]
+    fn render_eval_report_labels_score_misses() {
+        let results = vec![EvalResult {
+            input: "outage".to_string(),
+            expected: BTreeMap::from([("severity".to_string(), json!(4))]),
+            answers: BTreeMap::from([(
+                "severity".to_string(),
+                json!({"type": "score", "score": 2}),
+            )]),
+        }];
+        let out = render_eval_report(&results, &severity_preset(), false, ColorMode::off());
+        // The expected and got indices render as level labels, not raw numbers.
+        assert!(out.contains("expected Critical"));
+        assert!(out.contains("got Serious"));
     }
 
     #[test]
@@ -1178,7 +1338,7 @@ instructions = "A human must handle this."
             }
         });
         let answers = extract_answers(&response);
-        let out = render_answers(&answers, false, ColorMode::on());
+        let out = render_answers(&answers, &bare_preset(), false, ColorMode::on());
         // The question id is bold.
         assert!(out.contains("[1mdepartment"));
         // The chosen option is green.
@@ -1193,7 +1353,7 @@ instructions = "A human must handle this."
     fn render_answers_off_mode_has_no_ansi_escapes() {
         let response = json!({"answers": {"a": {"type": "noul", "noul": 0.5}}});
         let answers = extract_answers(&response);
-        let out = render_answers(&answers, false, ColorMode::off());
+        let out = render_answers(&answers, &bare_preset(), false, ColorMode::off());
         assert!(!out.contains('\u{1b}'));
     }
 
@@ -1201,7 +1361,7 @@ instructions = "A human must handle this."
     fn render_answers_json_mode_is_valid_json() {
         let response = json!({"answers": {"a": {"type": "noul", "noul": 0.5}}});
         let answers = extract_answers(&response);
-        let out = render_answers(&answers, true, ColorMode::off());
+        let out = render_answers(&answers, &bare_preset(), true, ColorMode::off());
         let parsed: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["a"]["noul"], 0.5);
     }
@@ -1369,7 +1529,7 @@ instructions = "A human must handle this."
             answers,
             Duration::from_millis(842),
         )];
-        let out = render_batch(&results, false, ColorMode::off());
+        let out = render_batch(&results, &bare_preset(), false, ColorMode::off());
         assert!(out.starts_with("#1: I was billed twice\n"));
         assert!(out.contains("*billing"));
         assert!(out.contains("97.00%"));
@@ -1389,7 +1549,7 @@ instructions = "A human must handle this."
             ),
             ("second".to_string(), answers, Duration::from_millis(22)),
         ];
-        let out = render_batch(&results, true, ColorMode::off());
+        let out = render_batch(&results, &bare_preset(), true, ColorMode::off());
         let parsed: Value = serde_json::from_str(&out).unwrap();
         let arr = parsed.as_array().unwrap();
         assert_eq!(arr.len(), 2);
@@ -1423,7 +1583,7 @@ instructions = "A human must handle this."
                 Duration::from_millis(900),
             ),
         ];
-        let out = render_comparison(&results, false, ColorMode::off());
+        let out = render_comparison(&results, &bare_preset(), false, ColorMode::off());
         assert!(out.contains("--- laptop-a (laya) ---"));
         assert!(out.contains("--- gpu-b (laya) ---"));
         // Each profile gets its own block of answers.
@@ -1452,7 +1612,7 @@ instructions = "A human must handle this."
                 Duration::from_millis(22),
             ),
         ];
-        let out = render_comparison(&results, true, ColorMode::off());
+        let out = render_comparison(&results, &bare_preset(), true, ColorMode::off());
         let parsed: Value = serde_json::from_str(&out).unwrap();
         let arr = parsed.as_array().unwrap();
         assert_eq!(arr.len(), 2);
@@ -1657,7 +1817,7 @@ instructions = "A human must handle this."
 
     #[test]
     fn render_eval_report_tallies_questions_and_misses() {
-        let report = render_eval_report(&eval_results(), false, ColorMode::off());
+        let report = render_eval_report(&eval_results(), &bare_preset(), false, ColorMode::off());
         assert_eq!(
             report,
             "eval: 2 inputs, 4 answers\n  department    1/2  50.0%\n  needs_human   1/1  100.0%\n  severity      0/1  0.0%\nmisses:\n  [2] \"My router keeps dropping\"\n      department: expected technical, got sales\n      severity: expected 4, got 5\n"
@@ -1671,7 +1831,7 @@ instructions = "A human must handle this."
             expected: serde_json::from_str(r#"{"department": "billing"}"#).unwrap(),
             answers: serde_json::from_str(r#"{"department": {"choice": "billing"}}"#).unwrap(),
         }];
-        let report = render_eval_report(&results, false, ColorMode::off());
+        let report = render_eval_report(&results, &bare_preset(), false, ColorMode::off());
         assert_eq!(
             report,
             "eval: 1 inputs, 1 answers\n  department    1/1  100.0%\nall answers match\n"
@@ -1685,13 +1845,13 @@ instructions = "A human must handle this."
             expected: serde_json::from_str(r#"{"a": "x"}"#).unwrap(),
             answers: BTreeMap::new(),
         }];
-        let report = render_eval_report(&results, false, ColorMode::off());
+        let report = render_eval_report(&results, &bare_preset(), false, ColorMode::off());
         assert!(report.contains("a: expected x, got <missing>"));
     }
 
     #[test]
     fn render_eval_report_json_shape() {
-        let report = render_eval_report(&eval_results(), true, ColorMode::off());
+        let report = render_eval_report(&eval_results(), &bare_preset(), true, ColorMode::off());
         let value: Value = serde_json::from_str(&report).unwrap();
         assert_eq!(value["inputs"], 2);
         assert_eq!(value["answers"], 4);
@@ -1714,7 +1874,7 @@ instructions = "A human must handle this."
 
     #[test]
     fn render_eval_report_colors_the_accuracy() {
-        let report = render_eval_report(&eval_results(), false, ColorMode::on());
+        let report = render_eval_report(&eval_results(), &bare_preset(), false, ColorMode::on());
         assert!(report.contains("\u{1b}[31m50.0%\u{1b}[0m"));
         assert!(report.contains("\u{1b}[32m100.0%\u{1b}[0m"));
         assert!(report.contains("\u{1b}[1mmisses:"));

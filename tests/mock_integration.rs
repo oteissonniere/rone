@@ -234,7 +234,7 @@ fn severity_preset_renders_score_and_noul() {
     assert_eq!(code, 0, "stderr: {stderr}");
     // The score answer renders as a plain value, not raw JSON.
     assert!(stdout.contains("severity:"), "stdout: {stdout}");
-    assert!(stdout.contains("score: 4"), "stdout: {stdout}");
+    assert!(stdout.contains("score: Critical"), "stdout: {stdout}");
     assert!(!stdout.contains("{\"type\":\"score\""), "stdout: {stdout}");
     // The same `needs_human` question as the triage preset.
     assert!(stdout.contains("needs_human:"), "stdout: {stdout}");
@@ -458,7 +458,7 @@ fn ask_composed_presets_merges_questions_in_one_request() {
     // Every question of both presets is answered in a single request.
     assert!(stdout.contains("department:"), "stdout: {stdout}");
     assert!(stdout.contains("severity:"), "stdout: {stdout}");
-    assert!(stdout.contains("score: 4"), "stdout: {stdout}");
+    assert!(stdout.contains("score: Critical"), "stdout: {stdout}");
     // `needs_human` is defined identically in both presets: deduplicated,
     // answered once.
     assert_eq!(

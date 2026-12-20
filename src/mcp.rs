@@ -310,7 +310,7 @@ async fn ask_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcome>
     .await?;
     let answers = extract_answers(&response);
 
-    let mut text = render_answers(&answers, common.as_json, ColorMode::off());
+    let mut text = render_answers(&answers, &preset, common.as_json, ColorMode::off());
     let mut below = false;
     if let Some(min) = target.min_confidence {
         let failed = below_threshold(&answers, min);
@@ -405,7 +405,7 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
             .iter()
             .map(|(state, answers)| (state.clone(), answers.clone(), Duration::ZERO))
             .collect();
-        render_batch(&with_latency, true, ColorMode::off())
+        render_batch(&with_latency, &preset, true, ColorMode::off())
     } else {
         results
             .iter()
@@ -415,7 +415,7 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
                     "#{}: {}\n{}",
                     i + 1,
                     state,
-                    render_answers(answers, false, ColorMode::off())
+                    render_answers(answers, &preset, false, ColorMode::off())
                 )
             })
             .collect::<Vec<_>>()

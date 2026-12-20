@@ -423,9 +423,9 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             if comparing {
-                println!("{}", render_comparison(&results, json, colors));
+                println!("{}", render_comparison(&results, &preset, json, colors));
             } else {
-                let mut out = render_answers(&results[0].2, json, colors);
+                let mut out = render_answers(&results[0].2, &preset, json, colors);
                 if !json {
                     out.push('\n');
                     out.push_str(&render_latency(results[0].3));
@@ -497,7 +497,7 @@ async fn main() -> Result<()> {
                 }
                 results.push((state.clone(), answers, elapsed));
             }
-            println!("{}", render_batch(&results, json, colors));
+            println!("{}", render_batch(&results, &preset, json, colors));
             // The total covers the whole batch, measured around the loop.
             if !json {
                 println!("total: {}", format_duration(total_started.elapsed()));
@@ -561,7 +561,7 @@ async fn main() -> Result<()> {
                     answers,
                 });
             }
-            println!("{}", render_eval_report(&results, json, colors));
+            println!("{}", render_eval_report(&results, &preset, json, colors));
         }
         Command::ListPresets => {
             if preset_dirs().is_empty() {

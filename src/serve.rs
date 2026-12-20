@@ -54,8 +54,8 @@ use anyhow::{Context, Result, bail};
 
 use rone::config::{Config, Profile, config_home, load_config, resolve_target};
 use rone::{
-    below_threshold, build_request, extract_answers, list_presets, load_preset_with_source,
-    parse_preset, preset_dirs, read_state, validate,
+    below_threshold, build_request, extract_answers, level_label, list_presets,
+    load_preset_with_source, parse_preset, preset_dirs, read_state, score_levels, validate,
 };
 
 /// What the console currently shows: the active config and preset names.
@@ -603,8 +603,14 @@ function renderTestResult(r) {
     const a = r.answers[id];
     const conf = a.confidence != null ? a.confidence : (a.noul != null ? a.noul : a.prob);
     const pct = v => (Number(v) * 100).toFixed(1) + ' %';
-    const probs = a.probabilities ? Object.entries(a.probabilities).map(([k, v]) => esc(k) + ' ' + pct(v)).join(', ') : '';
-    const value = (a.score != null) ? esc('score: ' + String(a.score)) : dash(a.choice);
+    const lvl = (key) => {
+      const lv = r.levels && r.levels[id];
+      const idx = Number(key);
+      if (lv && Number.isInteger(idx) && idx >= 0 && idx < lv.length) return lv[idx];
+      return String(key);
+    };
+    const probs = a.probabilities ? Object.entries(a.probabilities).map(([k, v]) => esc(lvl(k)) + ' ' + pct(v)).join(', ') : '';
+    const value = (a.score != null) ? esc('score: ' + lvl(a.score)) : dash(a.choice);
     rows += '<tr><td>' + esc(id) + '</td><td>' + value + '</td><td>' + (conf != null ? pct(conf) : '—') + '</td><td class="muted">' + probs + '</td></tr>';
   }
   let html = '<p class="muted">' + esc(r.preset) + ' — ' + t('word_model') + ' ' + esc(r.model) + ' — ' + r.elapsed_ms.toFixed(0) + ' ms</p>';
@@ -1436,6 +1442,11 @@ async fn api_test(
         }
     }
 
+    let levels: BTreeMap<String, Vec<String>> = score_levels(&preset)
+        .into_iter()
+        .map(|(id, lvls)| (id, lvls.iter().map(|l| level_label(l)).collect()))
+        .collect();
+
     (
         StatusCode::OK,
         Json(json!({
@@ -1443,6 +1454,7 @@ async fn api_test(
             "model": target.model,
             "dry_run": false,
             "answers": answers,
+            "levels": levels,
             "elapsed_ms": elapsed_ms,
             "warnings": warnings,
         })),
@@ -2043,6 +2055,43 @@ mod tests {
             serde_json::json!(["answer 'needs_human': confidence 0.76 is below threshold 0.90"])
         );
         assert!(json["elapsed_ms"].as_f64().unwrap() > 0.0);
+    }
+
+    /// The severity preset ships score levels, so the test response carries the
+    /// extracted level labels for the console to render instead of raw indices.
+    #[tokio::test]
+    async fn api_test_severity_returns_score_levels() {
+        let port = spawn_mock().await;
+
+        let config = Config {
+            default_profile: Some("mock".into()),
+            profiles: BTreeMap::from([(
+                "mock".to_string(),
+                Profile {
+                    base_url: format!("http://127.0.0.1:{port}/v1"),
+                    model: DEFAULT_MODEL.to_string(),
+                    min_confidence: None,
+                    api_key: None,
+                    timeout: Some(5),
+                },
+            )]),
+        };
+        let app = app_state(Some(config), vec!["severity".to_string()]);
+        let (status, json) = api_test(
+            axum::extract::State(app),
+            super::BearerAuth,
+            axum::extract::Json(test_body("severity", TEST_STATE, Some("mock"), false)),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        // The mock pins severity to index 4 for this state.
+        assert_eq!(json["answers"]["severity"]["score"], serde_json::json!(4));
+        // The level labels are sent so the console can render "Critical".
+        assert_eq!(
+            json["levels"]["severity"],
+            serde_json::json!(["Minor", "Moderate", "Serious", "Severe", "Critical"])
+        );
     }
 
     #[tokio::test]
