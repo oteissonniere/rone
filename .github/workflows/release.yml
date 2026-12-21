@@ -96,13 +96,27 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+          # Release body = this version's CHANGELOG section only (prose intro +
+          # bullets), without the static file header or the "## [x.y.z]" heading:
+          # the feed already shows the release title and date, and the boilerplate
+          # header just pushes the real content below the fold.
+          awk -v v="$version" '
+            index($0, "## [" v "]") == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "::error::CHANGELOG.md has no section for v${version}"
+            exit 1
+          fi
           if gh release view "v${version}" >/dev/null 2>&1; then
-            echo "::notice::Release v${version} already exists - uploading only assets."
+            echo "::notice::Release v${version} already exists - uploading assets and syncing notes."
             gh release upload "v${version}" --clobber dist/*/*.tar.gz*
+            gh release edit "v${version}" --notes-file release-notes.md
           else
             gh release create "v${version}" \
               --title "Rone v${version}" \
-              --notes-file CHANGELOG.md \
+              --notes-file release-notes.md \
               dist/*/*.tar.gz*
           fi
 

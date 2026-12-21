@@ -54,6 +54,12 @@ parle à un endpoint `/v1/systemone` compatible (LM Studio, mock local…).
 - Release : bump `version` dans Cargo.toml + entrée CHANGELOG.md → tag
   `vX.Y.Z` pushé → workflow release.yml (bottles GHCR macos, gardefou
   TAP_GITHUB_TOKEN) → tap oteissonniere/homebrew-rone.
+- Changelog : chaque entrée = `## [x.y.z] - date`, puis 1-2 phrases d'intro
+  lisibles (c'est le corps de la release GitHub, style Immich), puis les
+  puces `### Added / Fixed / Changed`. `release.yml` n'extrait que la
+  section de la version (intro + puces) comme corps de release — ni header
+  statique ni titre de version (la feed affiche déjà titre + date). Le
+  header du fichier reste minimal (`# Changelog` seulement).
 
 ## Conventions à respecter
 - `anyhow` pour les erreurs ; `serde` derive partout.
