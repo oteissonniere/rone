@@ -256,7 +256,7 @@ const INDEX_HTML: &str = r###"<!doctype html>
   </a>
   <div class="topbar-right">
     <div class="brand-meta" data-i18n="brand_meta">System One · local console</div>
-    <div class="lang-switch" role="group" aria-label="Language">
+    <div class="lang-switch" role="group" aria-label="Language" data-i18n-aria="lang_group_aria">
       <button id="lang-en" type="button" class="lang-btn" aria-pressed="true">EN</button>
       <button id="lang-fr" type="button" class="lang-btn" aria-pressed="false">FR</button>
     </div>
@@ -318,7 +318,15 @@ const INDEX_HTML: &str = r###"<!doctype html>
 </section>
 
 <script>
-const EXAMPLE_TEXT = 'I was billed twice for the same invoice, please refund the duplicate.';
+const EXAMPLE_TEXT = {
+  en: 'I was billed twice for the same invoice, please refund the duplicate.',
+  fr: 'J\'ai été facturé deux fois pour la même facture, merci de rembourser le doublon.'
+};
+function exampleText() { return EXAMPLE_TEXT[LANG] || EXAMPLE_TEXT.en; }
+function refreshExampleText() {
+  const el = document.getElementById('test-text');
+  if (!el.value.trim() || el.value === EXAMPLE_TEXT.en || el.value === EXAMPLE_TEXT.fr) el.value = exampleText();
+}
 
 const I18N = {
   en: {
@@ -360,7 +368,13 @@ const I18N = {
     th_question: 'question',
     th_answer: 'answer',
     th_confidence: 'confidence',
-    th_probabilities: 'probabilities'
+    th_probabilities: 'probabilities',
+    word_score: 'score',
+    unit_ms: 'ms',
+    chip_user: 'user',
+    err_http: 'HTTP',
+    btn_delete_profile: 'Delete profile',
+    lang_group_aria: 'Language'
   },
   fr: {
     title: 'Rone — console embarquée',
@@ -401,7 +415,13 @@ const I18N = {
     th_question: 'question',
     th_answer: 'réponse',
     th_confidence: 'confiance',
-    th_probabilities: 'probabilités'
+    th_probabilities: 'probabilités',
+    word_score: 'score',
+    unit_ms: 'ms',
+    chip_user: 'user',
+    err_http: 'HTTP',
+    btn_delete_profile: 'Supprimer le profil',
+    lang_group_aria: 'Langue'
   }
 };
 let LANG = localStorage.getItem('rone_lang') === 'fr' ? 'fr' : 'en';
@@ -416,6 +436,7 @@ function applyLang() {
   document.querySelectorAll('[data-i18n-aria]').forEach(el => { el.setAttribute('aria-label', t(el.getAttribute('data-i18n-aria'))); });
   document.getElementById('lang-en').setAttribute('aria-pressed', LANG === 'en' ? 'true' : 'false');
   document.getElementById('lang-fr').setAttribute('aria-pressed', LANG === 'fr' ? 'true' : 'false');
+  refreshExampleText();
 }
 
 function setLang(lang) {
@@ -441,7 +462,7 @@ async function api(path, method, bodyObj) {
   if (bodyObj !== undefined) opts.body = JSON.stringify(bodyObj);
   const resp = await fetch(path, opts);
   const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error((data.error || 'HTTP ' + resp.status) + ' — ' + path);
+  if (!resp.ok) throw new Error((data.error || t('err_http') + ' ' + resp.status) + ' — ' + path);
   return data;
 }
 
@@ -473,7 +494,7 @@ function renderProfiles(s) {
     html += '<tr><td>' + esc(p.name + mark) + '</td><td>' + esc(p.base_url) + '</td><td>' + esc(p.model)
       + '</td><td>' + dash(p.min_confidence) + '</td><td>' + dash(p.timeout) + '</td>'
       + '<td><button onclick="setDefaultProfile(\'' + esc(p.name) + '\')">' + t('btn_default') + '</button> '
-      + '<button onclick="deleteProfile(\'' + esc(p.name) + '\')">✕</button></td></tr>';
+      + '<button onclick="deleteProfile(\'' + esc(p.name) + '\'')" aria-label="' + esc(t('btn_delete_profile')) + '" title="' + esc(t('btn_delete_profile')) + '">✕</button></td></tr>';
   }
   html += '</table>';
   if (s.default_profile) html += '<p class="muted">' + t('default_note') + esc(s.default_profile) + ')</p>';
@@ -510,7 +531,7 @@ function renderPresetList(s) {
   const copies = s.user_copies || [];
   document.getElementById('preset-list').innerHTML = s.presets.map(n =>
     '<span class="chip' + (n === selectedPreset ? ' selected' : '') + '" onclick="selectPreset(\'' + esc(n) + '\')">' + esc(n)
-      + (copies.includes(n) ? '<span class="chip-badge">user</span>' : '') + '</span>'
+      + (copies.includes(n) ? '<span class="chip-badge">' + esc(t('chip_user')) + '</span>' : '') + '</span>'
   ).join('');
 }
 
@@ -579,7 +600,7 @@ function fillTestSelects(s) {
   if (curp && s.profiles.some(p => p.name === curp)) prof.value = curp;
 
   const text = document.getElementById('test-text');
-  if (!text.value.trim()) text.value = EXAMPLE_TEXT;
+  if (!text.value.trim()) text.value = exampleText();
 }
 
 document.getElementById('test-form').addEventListener('submit', async e => {
@@ -610,10 +631,10 @@ function renderTestResult(r) {
       return String(key);
     };
     const probs = a.probabilities ? Object.entries(a.probabilities).map(([k, v]) => esc(lvl(k)) + ' ' + pct(v)).join(', ') : '';
-    const value = (a.score != null) ? esc('score: ' + lvl(a.score)) : dash(a.choice);
+    const value = (a.score != null) ? esc(t('word_score') + ': ' + lvl(a.score)) : dash(a.choice);
     rows += '<tr><td>' + esc(id) + '</td><td>' + value + '</td><td>' + (conf != null ? pct(conf) : '—') + '</td><td class="muted">' + probs + '</td></tr>';
   }
-  let html = '<p class="muted">' + esc(r.preset) + ' — ' + t('word_model') + ' ' + esc(r.model) + ' — ' + r.elapsed_ms.toFixed(0) + ' ms</p>';
+  let html = '<p class="muted">' + esc(r.preset) + ' — ' + t('word_model') + ' ' + esc(r.model) + ' — ' + r.elapsed_ms.toFixed(0) + ' ' + t('unit_ms') + '</p>';
   html += '<table><tr><th>' + t('th_question') + '</th><th>' + t('th_answer') + '</th><th>' + t('th_confidence') + '</th><th>' + t('th_probabilities') + '</th></tr>' + rows + '</table>';
   if (r.warnings && r.warnings.length) {
     html += '<ul class="warn">' + r.warnings.map(w => '<li>' + esc(w) + '</li>').join('') + '</ul>';
@@ -631,7 +652,7 @@ document.getElementById('logout').onclick = async () => {
   try { await api('/api/logout', 'POST', {}); document.getElementById('login-token').value = ''; refresh(); } catch (e) { showErr(e.message); }
 };
 
-document.getElementById('test-text').value = EXAMPLE_TEXT;
+document.getElementById('test-text').value = exampleText();
 applyLang();
 refresh();
 </script>
@@ -2141,6 +2162,27 @@ mod tests {
         assert!(INDEX_HTML.contains("localStorage.getItem('rone_lang')"));
         assert!(INDEX_HTML.contains("localStorage.setItem('rone_lang', lang)"));
         assert!(INDEX_HTML.contains("applyLang();\nrefresh();"));
+    }
+
+    /// Issue #16: user-visible dynamic strings (example text, score label,
+    /// elapsed unit, user badge, HTTP fallback, delete-profile label) live in
+    /// the i18n catalogs instead of being hardcoded in the renderers.
+    #[test]
+    fn dynamic_strings_are_covered_by_i18n() {
+        // Example text has EN and FR variants, switched with the language.
+        assert!(INDEX_HTML.contains("const EXAMPLE_TEXT = {"));
+        assert!(INDEX_HTML.contains("I was billed twice"));
+        assert!(INDEX_HTML.contains("rembourser le doublon"));
+        // Renderers reference the keys, not literals.
+        assert!(INDEX_HTML.contains("t('word_score')"));
+        assert!(INDEX_HTML.contains("t('unit_ms')"));
+        assert!(INDEX_HTML.contains("t('chip_user')"));
+        assert!(INDEX_HTML.contains("t('err_http')"));
+        assert!(INDEX_HTML.contains("t('btn_delete_profile')"));
+        // Both catalogs define the new keys (EN/FR differ where it matters).
+        assert!(INDEX_HTML.contains("btn_delete_profile: 'Delete profile'"));
+        assert!(INDEX_HTML.contains("btn_delete_profile: 'Supprimer le profil'"));
+        assert!(INDEX_HTML.contains("lang_group_aria: 'Langue'"));
     }
 
     // -------------------------------------------------------------------
