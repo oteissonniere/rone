@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.4] - 2026-12-21
+
+### Changed
+
+- The web console's remaining hardcoded user-visible strings now go through the i18n catalogs (issue #16). The example test text has English and French variants switched with the language — the textarea is only refilled when empty or still holding an example, never overwriting what was typed; the score label, the elapsed `ms` unit, the `user` preset badge, the HTTP error fallback and the delete-profile button label are translated, and the language switch group gets a translated `aria-label`. Config field identifiers (`base_url`, `model`, `min_confidence`, `api_key`, `timeout`) stay untranslated because they map to `rone.toml` keys.
+
 ## [0.6.3] - 2026-12-20
 
 ### Added
