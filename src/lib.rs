@@ -566,6 +566,11 @@ fn prob_key_label(levels: Option<&Vec<String>>, key: &str) -> String {
 /// as JSON. The preset supplies the `score` question levels so score answers
 /// show their criterion labels; pass a preset without levels to fall back to
 /// the raw indices.
+///
+/// Each answer that carries a confidence — the `confidence` field for
+/// `choice`, the `noul`/`prob` value otherwise — is followed by a
+/// `confidence:` line, matching the web console's confidence column. Score
+/// answers carry no confidence and get no line.
 pub fn render_answers(
     answers: &BTreeMap<String, Value>,
     preset: &Preset,
@@ -636,6 +641,14 @@ fn render_answers_with(
             out.push_str(&format!("  {}\n", colors.magnitude(&value, prob)));
         } else {
             out.push_str(&format!("  {answer}\n"));
+        }
+        // Confidence indicator: every answer that carries one — the
+        // `confidence` field for `choice`, `noul`/`prob` otherwise — gets a
+        // `confidence:` line, matching the web console's confidence column.
+        // Score answers carry no confidence, so they get no line. Plain text,
+        // so the rendering stays colour-safe.
+        if let Some(conf) = answer_confidence(answer) {
+            out.push_str(&format!("  confidence: {:.2}%\n", conf * 100.0));
         }
     }
     out
@@ -1270,6 +1283,40 @@ instructions = "A human must handle this."
         let out = render_answers(&answers, &bare_preset(), false, ColorMode::off());
         assert!(out.contains("yes:"));
         assert!(out.contains("34.40%"));
+    }
+
+    #[test]
+    fn render_answers_shows_confidence_line_for_choice() {
+        let response = json!({
+            "answers": {
+                "department": {
+                    "type": "choice",
+                    "choice": "billing",
+                    "confidence": 0.95,
+                    "probabilities": {"billing": 0.95, "technical": 0.05}
+                }
+            }
+        });
+        let answers = extract_answers(&response);
+        let out = render_answers(&answers, &bare_preset(), false, ColorMode::off());
+        assert!(out.contains("confidence: 95.00%"));
+    }
+
+    #[test]
+    fn render_answers_shows_confidence_line_for_noul() {
+        let response = json!({"answers": {"needs_human": {"type": "noul", "noul": 0.344}}});
+        let answers = extract_answers(&response);
+        let out = render_answers(&answers, &bare_preset(), false, ColorMode::off());
+        assert!(out.contains("confidence: 34.40%"));
+    }
+
+    #[test]
+    fn render_answers_score_has_no_confidence_line() {
+        let response = json!({"answers": {"severity": {"type": "score", "score": 4}}});
+        let answers = extract_answers(&response);
+        let out = render_answers(&answers, &severity_preset(), false, ColorMode::off());
+        assert!(out.contains("score: Critical"));
+        assert!(!out.contains("confidence:"));
     }
 
     #[test]
