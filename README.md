@@ -377,10 +377,13 @@ live endpoint):
   `--json` mode for scripts. A `score` answer shows the preset's level label
   (e.g. `score: Critical`) instead of the raw index, and a probability
   distribution over the levels is labeled the same way; this applies to `ask`,
-  `batch`, `eval`, the MCP tools and the web console. Text output is colored on
-  a terminal (bold ids, green/yellow/red magnitudes); piping disables colors,
-  `--no-color` forces them off, and the `NO_COLOR` environment variable is
-  honored.
+  `batch`, `eval`, the MCP tools and the web console. Every answer that
+  carries a confidence — a `choice` pick, or a `noul`/probability value — is
+  followed by a `confidence:` line in `ask`, `batch` and profile comparison,
+  mirroring the console's confidence column; score answers carry no
+  confidence. Text output is colored on a terminal (bold ids,
+  green/yellow/red magnitudes); piping disables colors, `--no-color` forces
+  them off, and the `NO_COLOR` environment variable is honored.
 - **Request latency**: in text mode, the duration of each request is shown
   under the answer table (`elapsed: 842 ms`, seconds above 1 s); in batch
   mode one line per input plus a `total:` line for the whole run.

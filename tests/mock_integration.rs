@@ -142,6 +142,9 @@ fn ask_renders_answers_in_text_mode() {
     assert!(stdout.contains("97.70%"), "stdout: {stdout}");
     assert!(stdout.contains("needs_human:"), "stdout: {stdout}");
     assert!(stdout.contains("76.10%"), "stdout: {stdout}");
+    // Answers that carry a confidence get their own confidence line (issue #17).
+    assert!(stdout.contains("confidence: 97.70%"), "stdout: {stdout}");
+    assert!(stdout.contains("confidence: 76.10%"), "stdout: {stdout}");
     drop(server);
 }
 
@@ -239,6 +242,9 @@ fn severity_preset_renders_score_and_noul() {
     // The same `needs_human` question as the triage preset.
     assert!(stdout.contains("needs_human:"), "stdout: {stdout}");
     assert!(stdout.contains("76.10%"), "stdout: {stdout}");
+    // Only `needs_human` carries a confidence: the score answer gets no line.
+    assert!(stdout.contains("confidence: 76.10%"), "stdout: {stdout}");
+    assert_eq!(stdout.matches("confidence:").count(), 1, "stdout: {stdout}");
     drop(server);
 }
 
@@ -302,6 +308,8 @@ fn batch_renders_numbered_blocks_in_text_mode() {
         stdout.contains(&format!("#2: {STATE_2}")),
         "stdout: {stdout}"
     );
+    // Every triage answer carries a confidence line: 2 questions × 2 inputs.
+    assert_eq!(stdout.matches("confidence:").count(), 4, "stdout: {stdout}");
     drop(server);
 }
 
@@ -366,6 +374,12 @@ fn ask_comparison_renders_one_block_per_profile() {
     // The mock answers are a pure function of the input, so both profiles
     // pick the same option.
     assert_eq!(stdout.matches("*sales").count(), 2, "stdout: {stdout}");
+    // Confidence lines render in both blocks, values included.
+    assert_eq!(
+        stdout.matches("confidence: 97.70%").count(),
+        2,
+        "stdout: {stdout}"
+    );
     drop(server);
 }
 
