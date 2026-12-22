@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.6] - 2026-12-22
+
+Patch release: the web console's answer column now reads `noul` and `prob` answers instead of showing a dash, so the Test Lab is as readable as the CLI.
+
+### Fixed
+
+- The Test Lab answer column renders `noul` answers as the translated yes label plus their probability (`yes: X %` in English, `oui: X %` in French) and `prob` answers as their percentage, mirroring the CLI output instead of falling through to `—` (issue #18).
+
 ## [0.6.5] - 2026-12-22
 
 Patch release: text answers from the CLI now carry a confidence line, so every rendered decision shows how solid it is at a glance — no need to switch to JSON to see the number behind a label.
