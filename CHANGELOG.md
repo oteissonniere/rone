@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.5] - 2026-12-22
+
+Patch release: text answers from the CLI now carry a confidence line, so every rendered decision shows how solid it is at a glance — no need to switch to JSON to see the number behind a label.
+
+### Added
+
+- `ask`, `batch` and `eval` text answers render a `confidence: XX.XX%` line under each answer. For `choice` answers it is the chosen option's confidence, for `noul`/`prob` answers it falls back to the displayed value, and `score` answers carry no confidence so no line is shown. The line is plain text, so it appears identically on TTY and non-TTY output regardless of colour settings (issue #17).
+
 ## [0.6.4] - 2026-12-21
 
 Patch release: the web console is now fully bilingual. The last hardcoded user-visible strings — example test text, score level labels, the elapsed-time unit, profile badges, HTTP error fallbacks and button labels — all go through the EN/FR catalogs, so the interface reads consistently in both languages.
