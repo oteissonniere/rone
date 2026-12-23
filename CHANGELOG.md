@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.7] - 2026-12-23
+
+Patch release: the Docker image now carries standard OCI labels (version, source repository), so container update tools like Arcane can resolve and display the release changelog instead of reporting a bare digest diff.
+
+### Changed
+
+- The Docker image embeds the standard OCI label set (`org.opencontainers.image.version`, `.source`, `.url`, `.title`, `.description`, `.licenses`, `.revision`) baked at build time. Update tooling that reads these labels — notably Arcane, which fetches the matching GitHub release notes — now shows what changed between two image versions (issue #20).
+
 ## [0.6.6] - 2026-12-22
 
 Patch release: the web console's answer column now reads `noul` and `prob` answers instead of showing a dash, so the Test Lab is as readable as the CLI.
