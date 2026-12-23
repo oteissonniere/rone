@@ -305,6 +305,27 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
+      # Standard OCI labels, baked into the per-arch image config (the manifest
+      # merge below keeps them). Tooling like Arcane reads org.opencontainers.image.version
+      # + .source to locate the GitHub release and show its changelog; without
+      # them an update check can only report a digest diff.
+      - name: Compute OCI labels
+        id: labels
+        shell: bash
+        run: |
+          version="${REF_NAME#v}"
+          {
+            echo 'list<<EOF'
+            echo 'org.opencontainers.image.title=rone'
+            echo "org.opencontainers.image.version=${version}"
+            echo 'org.opencontainers.image.source=https://github.com/oteissonniere/rone'
+            echo 'org.opencontainers.image.url=https://github.com/oteissonniere/rone'
+            echo 'org.opencontainers.image.description=Rust CLI exposing System One decision models (ask, batch, eval, MCP, web console)'
+            echo 'org.opencontainers.image.licenses=MIT'
+            echo "org.opencontainers.image.revision=${GITHUB_SHA}"
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -314,6 +335,7 @@ jobs:
           # job below merges the two plain images.
           provenance: false
           tags: ghcr.io/oteissonniere/rone:sha-${{ github.sha }}-${{ matrix.arch }}
+          labels: ${{ steps.labels.outputs.list }}
 
   # Merges the two per-arch digests into the release tags:
   # ghcr.io/oteissonniere/rone:<version> and :latest.
