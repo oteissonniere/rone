@@ -1107,10 +1107,7 @@ fn edit_user_config(
     check_profile_write(effective.as_deref(), &path)
         .map_err(|err| (StatusCode::CONFLICT, format!("{err:#}")))?;
     let mut config = if path.is_file() {
-        std::fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {}", path.display()))
-            .and_then(|content| Config::parse(&content))
-            .map_err(internal)?
+        read_user_config(&path).map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
     } else {
         Config::default()
     };
@@ -1121,6 +1118,31 @@ fn edit_user_config(
     save_config_file(&path, &config).map_err(internal)?;
     snap.config = Some(config);
     Ok(())
+}
+
+/// Read the user config file for an edit. The error is written for an HTTP
+/// client: a TOML syntax error is reported by its line number only, never
+/// with the parser's own message, which quotes the offending source line or
+/// value — possibly an `api_key`.
+fn read_user_config(path: &StdPath) -> Result<Config, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    Config::parse(&content).map_err(|err| {
+        match err.chain().find_map(|cause| cause.downcast_ref::<toml::de::Error>()) {
+            Some(toml_err) => {
+                let line = toml_err.span().map_or(String::new(), |span| {
+                    let before = &content[..span.start.min(content.len())];
+                    format!(" (line {})", before.matches('\n').count() + 1)
+                });
+                format!(
+                    "the user config file {} is not valid TOML{line}; fix it before editing profiles",
+                    path.display()
+                )
+            }
+            // Validation messages name a profile and a setting, no secret.
+            None => format!("in the user config file {}: {err:#}", path.display()),
+        }
+    })
 }
 
 /// Run a config through the standard validation (`Config::parse` on its TOML
@@ -2132,6 +2154,38 @@ mod tests {
         // A valid config passes.
         upsert_profile(&mut config, &body("prod", true));
         super::validate_config(&config).unwrap();
+    }
+
+    /// A broken user config is reported by line number, without the source
+    /// line the TOML parser would quote (it may hold an API key).
+    #[test]
+    fn a_broken_user_config_never_leaks_its_content() {
+        let dir = temp_dir("broken-config");
+        let path = dir.join("rone.toml");
+        std::fs::write(&path, "[profiles.p]\napi_key = \"TOP-SECRET\" oops\n").unwrap();
+        let message = super::read_user_config(&path).unwrap_err();
+        assert!(!message.contains("TOP-SECRET"), "{message}");
+        assert!(message.contains("not valid TOML (line 2)"), "{message}");
+
+        std::fs::write(
+            &path,
+            "[profiles.p]\napi_key = \"TOP-SECRET\"\ntimeout = \"x\"\n",
+        )
+        .unwrap();
+        let message = super::read_user_config(&path).unwrap_err();
+        assert!(
+            !message.contains("TOP-SECRET") && !message.contains("\"x\""),
+            "{message}"
+        );
+
+        // A validation failure keeps its (harmless) reason.
+        std::fs::write(&path, "[profiles.p]\nmin_confidence = 2.0\n").unwrap();
+        let message = super::read_user_config(&path).unwrap_err();
+        assert!(
+            message.contains("min_confidence 2 must be between 0 and 1"),
+            "{message}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
