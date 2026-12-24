@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.6.8] - 2026-12-24
+
+Patch release: the web console works again — a stray quote in the delete-profile button markup broke the entire embedded script, leaving the dashboard without login, profiles, presets or language toggle. CI now lints the console script so this class of breakage cannot ship again.
+
+### Fixed
+
+- The web console loads and works again (issue #23). A stray quote in the delete-profile button string (`src/serve.rs`) caused a JavaScript SyntaxError that killed the whole embedded script: the dashboard rendered without the login prompt, with empty profiles/presets and a dead EN/FR toggle. Broken since 0.6.4 (introduced by the i18n pass, issue #16), affecting 0.6.4 through 0.6.7.
+
+### Added
+
+- A CI job extracts the console `<script>` block from `src/serve.rs` and runs `node --check` on it, so any future syntax error in the embedded console JavaScript fails CI instead of shipping.
+
 ## [0.6.7] - 2026-12-23
 
 Patch release: the Docker image now carries standard OCI labels (version, source repository), so container update tools like Arcane can resolve and display the release changelog instead of reporting a bare digest diff.
