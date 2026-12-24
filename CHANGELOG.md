@@ -1,5 +1,52 @@
 # Changelog
 
+## [0.7.0] - 2026-12-24
+
+Full code review and audit: the whole code base — CLI, MCP server, web console, Docker image and documentation — was read end to end, and every finding was reproduced against a local mock before being fixed. This release closes the security holes found in the console and the MCP endpoint, fixes the functional bugs, makes error messages say what actually went wrong, and removes the inconsistencies between commands.
+
+### Security
+
+- A console started without a token (loopback bind) now rejects requests whose `Host` is not a loopback address or whose `Origin` is another site (403), and `POST /mcp` requires `Content-Type: application/json` (415). A web page open in the same browser could previously call the API and the MCP endpoint, including through DNS rebinding.
+- Only the exact name `localhost` and real loopback IP addresses count as loopback. A name such as `127.evil.com` no longer does, so it cannot pass the guard above, and `--host` with such a name requires a token.
+- The MCP `ask` and `batch` tools no longer send a profile's `api_key` to a `base_url` overridden in the call. Define a dedicated profile for another endpoint.
+- Preset names are validated everywhere (CLI, MCP, console): a name with a path separator or a leading dot is refused instead of reading a file outside the preset directories.
+- The console escapes quotes and no longer builds inline handlers from profile or preset names, closing a script injection through a crafted name.
+
+### Fixed
+
+- `--api-key env:VAR` is resolved from the environment instead of being sent literally.
+- A `score` answer given as a float is labelled with its nearest level by `ask` (`Serious (1.58)`) and matched by `eval`; a score answer carrying `probabilities` marks the retained level and shows its `score:` line.
+- The console's preset editor shows the file that `ask` and the Test Lab actually load (it follows the preset search chain).
+- Profile writes from the console start from the user config file on disk, under one lock, instead of the snapshot taken at startup: concurrent or external edits are no longer lost.
+- `rone --config <path> serve` honours the given file.
+- `rone serve --host localhost`, `::1` and `[::1]` start.
+- MCP `json: true` output stays valid JSON: warnings go to a second content block.
+- `rone upgrade` and `rone list-presets` work with a broken config file.
+- An HTTP error whose body is not JSON reports its status (`server returned 401 Unauthorized: …`) instead of `invalid JSON response`, in the CLI, the MCP tools and the console.
+- Console errors carry their cause: a rejected preset shows the TOML line and reason, an unreachable endpoint the connection error.
+- A profile value that fails validation returns 400 with the reason instead of 500, and nothing is written.
+- `eval` accepts `true`/`false` as the expected value of a `noul` question; an unusable expected value is shown as written instead of an empty word.
+- An empty `api_key` counts as no key: no empty `Bearer` header is sent.
+- `rone upgrade` compares versions numerically and never downgrades a build newer than the latest release.
+- The score colour follows the question's own scale (2 to 10 levels) instead of a fixed 5-point one.
+- The Docker health check follows `RONE_SERVE_PORT`.
+
+### Added
+
+- `--preset a,b` merges presets in `batch`, `eval` and the MCP tools, as it already did in `ask`.
+- The console's profile table has an edit button that loads a profile into the form; emptying `min_confidence` or `timeout` then clears it (`POST /api/profiles` accepts an explicit `null` for both).
+- The Test Lab takes variables for `{{name}}` placeholders (`POST /api/test` accepts a `vars` object).
+
+### Changed
+
+- The console refuses (409) a write that would have no effect: saving a preset whose name already exists in `./presets`, or editing a profile while another config file (`--config`, `$RONE_CONFIG`, `./rone.toml`) is in effect.
+- A `$RONE_CONFIG` pointing to a missing file is an error, like `--config`, instead of being silently ignored.
+- `batch` prints the answers already obtained before reporting a failed request (exit code 1); the MCP `batch` tool returns them with `isError: true`.
+- A comma-separated profile list outside `ask` (`batch`, `eval`, `models`, MCP) is reported as an `ask`-only comparison instead of an unknown profile.
+- In the Docker image, the bundled presets live next to the binary (`/usr/local/bin/presets`) so that user copies made in the console take effect, and the bind address and port come from `RONE_SERVE_HOST` / `RONE_SERVE_PORT`.
+- `rone serve` startup messages are in English.
+- README and AGENTS.md match the actual behaviour (config search order, `rone models` output, console and MCP rules).
+
 ## [0.6.9] - 2026-12-24
 
 Patch release: noul answers now state their verdict instead of a raw yes probability, the console labels non-integer score values, and the Test Lab explains each question under its id.
