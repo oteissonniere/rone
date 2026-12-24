@@ -141,11 +141,28 @@ pub fn exe_install_kind() -> Option<InstallKind> {
     classify_install_kind(real.parent()?.to_str()?)
 }
 
-/// Whether a running version is already the latest published release. GitHub
-/// release tags look like `v0.2.1` while rone's own version is a plain semver
-/// string, so the tag's leading `v` is stripped before comparing.
-pub fn is_latest_release_tag(current_version: &str, latest_tag: &str) -> bool {
-    latest_tag.trim_start_matches('v') == current_version
+/// Whether a running version needs no upgrade: it is the latest published
+/// release, or newer than it (a build ahead of the last release must never be
+/// "upgraded" down to it). GitHub release tags look like `v0.2.1` while rone's
+/// own version is a plain semver string, so the tag's leading `v` is ignored.
+/// Versions are compared numerically (`0.10.0` is newer than `0.9.0`); when
+/// either one is not a plain `x.y.z`, only an exact match counts.
+pub fn is_up_to_date(current_version: &str, latest_tag: &str) -> bool {
+    let latest = latest_tag.trim_start_matches('v');
+    match (version_numbers(current_version), version_numbers(latest)) {
+        (Some(current), Some(latest)) => current >= latest,
+        _ => latest == current_version,
+    }
+}
+
+/// The numeric components of a plain `x.y.z` version, or `None` when the
+/// string is anything else (pre-release suffix, missing component, ...).
+fn version_numbers(version: &str) -> Option<Vec<u64>> {
+    let parts: Vec<u64> = version
+        .split('.')
+        .map(|part| part.parse().ok())
+        .collect::<Option<_>>()?;
+    (parts.len() == 3).then_some(parts)
 }
 
 /// Load a preset from `<dir>/<name>.toml`, the first file found in the
@@ -154,31 +171,53 @@ pub fn load_preset(name: &str) -> Result<Preset> {
     Ok(load_preset_with_source(name)?.0)
 }
 
-/// Load a preset and its raw TOML source, from `<dir>/<name>.toml`, the
-/// first file found in the preset search chain ([`preset_dirs`]).
-pub fn load_preset_with_source(name: &str) -> Result<(Preset, String)> {
-    let dirs = preset_dirs();
-    let path = dirs
-        .iter()
-        .map(|dir| dir.join(format!("{name}.toml")))
+/// Validate a preset name: non-empty and a single file name (no path
+/// separator, no leading dot), so a name can never escape a preset directory.
+/// Every loader goes through this, whatever the caller (CLI, MCP, console).
+pub fn validate_preset_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.starts_with('.') || name.contains('/') || name.contains('\\') {
+        bail!("invalid preset name '{name}'");
+    }
+    Ok(())
+}
+
+/// The file a preset name resolves to: `<dir>/<name>.toml` in the first of
+/// `dirs` that holds it, or `None` when no directory does.
+pub fn find_preset(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let file = format!("{name}.toml");
+    dirs.iter()
+        .map(|dir| dir.join(&file))
         .find(|path| path.is_file())
-        .with_context(|| {
-            let searched = dirs
-                .iter()
-                .map(|dir| dir.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            if searched.is_empty() {
-                format!("preset '{name}' not found (no presets/ directory found)")
-            } else {
-                format!("preset '{name}' not found (searched: {searched})")
-            }
-        })?;
-    let content = std::fs::read_to_string(&path)
+}
+
+/// Read and parse one preset file, returning the preset and its raw TOML
+/// source.
+pub fn load_preset_file(path: &Path) -> Result<(Preset, String)> {
+    let content = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read preset file {}", path.display()))?;
     let preset =
         parse_preset(&content).with_context(|| format!("in preset file {}", path.display()))?;
     Ok((preset, content))
+}
+
+/// Load a preset and its raw TOML source, from `<dir>/<name>.toml`, the
+/// first file found in the preset search chain ([`preset_dirs`]).
+pub fn load_preset_with_source(name: &str) -> Result<(Preset, String)> {
+    validate_preset_name(name)?;
+    let dirs = preset_dirs();
+    let path = find_preset(name, &dirs).with_context(|| {
+        let searched = dirs
+            .iter()
+            .map(|dir| dir.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if searched.is_empty() {
+            format!("preset '{name}' not found (no presets/ directory found)")
+        } else {
+            format!("preset '{name}' not found (searched: {searched})")
+        }
+    })?;
+    load_preset_file(&path)
 }
 
 /// Load several presets and merge their question sets into one preset:
@@ -214,6 +253,19 @@ pub fn load_presets(names: &[String]) -> Result<Preset> {
     Ok(merged)
 }
 
+/// Load a `--preset` argument: one preset name, or a comma-separated list
+/// (`a,b`) merged into one preset by [`load_presets`]. Names are trimmed and
+/// empty entries dropped.
+pub fn load_preset_list(spec: &str) -> Result<Preset> {
+    let names: Vec<String> = spec
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(String::from)
+        .collect();
+    load_presets(&names)
+}
+
 /// List the names of the presets available in the preset search chain
 /// ([`preset_dirs`]), sorted, duplicates removed.
 pub fn list_presets() -> Result<Vec<String>> {
@@ -240,8 +292,8 @@ pub fn list_presets() -> Result<Vec<String>> {
 }
 
 /// One labeled evaluation case: an input text and the expected answer for
-/// each question — a choice option name, `"yes"`/`"no"` for `noul`, a
-/// number for `score`.
+/// each question — a choice option name, `"yes"`/`"no"` (or `true`/`false`)
+/// for `noul`, a level index for `score`.
 #[derive(Deserialize, Debug, PartialEq)]
 pub struct EvalCase {
     pub input: String,
@@ -441,6 +493,36 @@ pub fn build_request(
     }))
 }
 
+/// Interpret the HTTP response of an endpoint: its JSON body on success, a
+/// readable error otherwise. The status is checked *before* the body is
+/// parsed, so an error page that is not JSON (a proxy's HTML `401`, a plain
+/// text `502`) still reports its status instead of a JSON parse error.
+/// `status` is the displayable status line (e.g. `401 Unauthorized`). The
+/// library stays HTTP-free: callers pass what their client received.
+pub fn parse_endpoint_response(
+    url: &str,
+    success: bool,
+    status: &str,
+    body: &str,
+) -> Result<Value> {
+    if !success {
+        let body = body.trim();
+        if body.is_empty() {
+            bail!("server returned {status}");
+        }
+        // A JSON error body is shown compact; anything else is cut short.
+        let detail = match serde_json::from_str::<Value>(body) {
+            Ok(json) => json.to_string(),
+            Err(_) if body.chars().count() > 300 => {
+                format!("{}…", body.chars().take(300).collect::<String>())
+            }
+            Err(_) => body.to_string(),
+        };
+        bail!("server returned {status}: {detail}");
+    }
+    serde_json::from_str(body).with_context(|| format!("invalid JSON response from {url}"))
+}
+
 /// Pull the `answers` map out of a `/v1/systemone` response.
 pub fn extract_answers(response: &Value) -> BTreeMap<String, Value> {
     response
@@ -484,7 +566,7 @@ pub fn below_threshold(answers: &BTreeMap<String, Value>, min: f64) -> Vec<(Stri
 
 /// The value an answer carries as a comparable string: the picked option
 /// for `choice`, `"yes"`/`"no"` for `noul` (0.5 and up is "yes"), the
-/// score for `score`.
+/// level index for `score` (a raw float is rounded to the nearest level).
 pub fn answer_value(answer: &Value) -> Option<String> {
     if let Some(choice) = answer.get("choice").and_then(Value::as_str) {
         return Some(choice.to_string());
@@ -492,10 +574,17 @@ pub fn answer_value(answer: &Value) -> Option<String> {
     if let Some(p) = answer.get("noul").and_then(Value::as_f64) {
         return Some(if p >= 0.5 { "yes".into() } else { "no".into() });
     }
+    score_value(answer).map(|s| (s.round() as u64).to_string())
+}
+
+/// The `score` an answer carries, as a number. Models return either a level
+/// index (`3`) or a raw float (`1.5807`); both are accepted. Negative or
+/// non-finite values are not scores.
+fn score_value(answer: &Value) -> Option<f64> {
     answer
         .get("score")
-        .and_then(Value::as_u64)
-        .map(|s| s.to_string())
+        .and_then(Value::as_f64)
+        .filter(|s| s.is_finite() && *s >= 0.0)
 }
 
 /// Whether the model's answer matches the expected value: an option name,
@@ -507,13 +596,16 @@ pub fn answer_matches(answer: &Value, expected: &Value) -> bool {
     }
 }
 
-/// The expected value as a comparable string: a string as-is, a number as
-/// its decimal representation.
+/// The expected value as a comparable string: a string as-is, a boolean as
+/// `"yes"`/`"no"`, a level index as its decimal representation. `None` for
+/// anything else (null, arrays, negative or fractional numbers).
 fn expected_value(expected: &Value) -> Option<String> {
-    expected
-        .as_str()
-        .map(|s| s.to_string())
-        .or_else(|| expected.as_u64().map(|n| n.to_string()))
+    match expected {
+        Value::String(s) => Some(s.clone()),
+        // `true`/`false` are the natural JSON spelling of a `noul` verdict.
+        Value::Bool(yes) => Some(if *yes { "yes" } else { "no" }.to_string()),
+        _ => expected.as_u64().map(|n| n.to_string()),
+    }
 }
 
 /// The ordered `levels` of every `score` question in the preset, keyed by
@@ -543,25 +635,38 @@ pub fn level_label(level: &str) -> String {
         .to_string()
 }
 
-/// The label shown for a score answer at level `index`: the preset's level
-/// label when the question has levels covering `index`, else the raw index.
-fn score_label(levels: Option<&Vec<String>>, index: u64) -> String {
-    match levels.and_then(|levels| levels.get(index as usize)) {
-        Some(level) => level_label(level),
-        None => index.to_string(),
+/// The text shown for a score `value`: the preset's level label when the
+/// question has levels covering it, else the raw number. A non-integer value
+/// (a raw model float) shows the nearest level plus the raw value, e.g.
+/// `Serious (1.58)`, like the web console does.
+fn score_text(levels: Option<&Vec<String>>, value: f64) -> String {
+    let is_integer = value.fract() == 0.0;
+    let mut index = value.round() as usize;
+    if let Some(levels) = levels
+        && !levels.is_empty()
+        && value < levels.len() as f64
+    {
+        // 4.6 on a 5-level scale rounds to 5: stay on the last level.
+        index = index.min(levels.len() - 1);
+    }
+    match levels.and_then(|levels| levels.get(index)) {
+        Some(level) if is_integer => level_label(level),
+        Some(level) => format!("{} ({value:.2})", level_label(level)),
+        None if is_integer => index.to_string(),
+        None => format!("{value:.2}"),
     }
 }
 
-/// The label shown for a probability key that is a score level index: the
-/// preset's level label when `key` parses as an index covered by `levels`,
-/// else the key as-is (option names, non-numeric keys).
+/// The label shown for a probability key that is a score level: the
+/// preset's level label when the question has levels and `key` is a number
+/// (see [`score_text`]), else the key as-is (option names, non-numeric keys).
 fn prob_key_label(levels: Option<&Vec<String>>, key: &str) -> String {
-    match key.parse::<usize>() {
-        Ok(index) => match levels.and_then(|levels| levels.get(index)) {
-            Some(level) => level_label(level),
-            None => key.to_string(),
-        },
-        Err(_) => key.to_string(),
+    if levels.is_none() {
+        return key.to_string();
+    }
+    match key.parse::<f64>() {
+        Ok(value) if value.is_finite() && value >= 0.0 => score_text(levels, value),
+        _ => key.to_string(),
     }
 }
 
@@ -597,6 +702,20 @@ fn render_answers_with(
     let mut out = String::new();
     for (id, answer) in answers {
         out.push_str(&format!("{}:\n", colors.bold(id)));
+        // Level label when the question has levels, raw number otherwise. The
+        // colour hint follows the position on the question's own scale (the
+        // last of its 2 to 10 levels is 1.0); without levels, a nominal
+        // 5-point scale.
+        let score_line = |score: f64| {
+            let top = match levels.get(id) {
+                Some(levels) if levels.len() > 1 => (levels.len() - 1) as f64,
+                _ => 5.0,
+            };
+            format!(
+                "  score: {}\n",
+                colors.magnitude(&score_text(levels.get(id), score), score / top)
+            )
+        };
         // choice: `probabilities` map + `choice` for the picked option
         if let Some(probs) = answer.get("probabilities").and_then(Value::as_object) {
             let qlevels = levels.get(id);
@@ -605,27 +724,39 @@ fn render_answers_with(
                 .filter_map(|(k, v)| v.as_f64().map(|p| (k.clone(), p)))
                 .collect();
             entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            // The picked entry: the `choice` option, or the level a `score`
+            // answer points at. Matched on the raw key, before labelling.
             let chosen = answer.get("choice").and_then(Value::as_str);
+            let chosen_level = score_value(answer).map(f64::round);
             // Score level indices become their labels; option names stay as-is.
-            let mapped: Vec<(String, f64)> = entries
+            let mapped: Vec<(String, f64, bool)> = entries
                 .iter()
-                .map(|(key, prob)| (prob_key_label(qlevels, key), *prob))
+                .map(|(key, prob)| {
+                    let picked = chosen == Some(key.as_str())
+                        || (chosen_level.is_some() && key.parse::<f64>().ok() == chosen_level);
+                    (prob_key_label(qlevels, key), *prob, picked)
+                })
                 .collect();
             // Pad to the widest label, at least the 24 columns the table uses.
             let width = mapped
                 .iter()
-                .map(|(name, _)| name.chars().count())
+                .map(|(name, _, _)| name.chars().count())
                 .max()
                 .unwrap_or(0)
                 .max(24);
-            for (name, prob) in &mapped {
+            for (name, prob, picked) in &mapped {
                 let line = format!("{name:<width$} {:>7.2}%", prob * 100.0, width = width);
-                if chosen == Some(name.as_str()) {
+                if *picked {
                     // The picked option stands out in green.
                     out.push_str(&format!("  {}\n", colors.green(&format!("*{line}"))));
                 } else {
                     out.push_str(&format!("  {line}\n"));
                 }
+            }
+            // A score answer that also carries a distribution still states
+            // the level it settled on.
+            if let Some(score) = score_value(answer) {
+                out.push_str(&score_line(score));
             }
         } else if let Some(prob) = answer.get("noul").and_then(Value::as_f64) {
             // Show the verdict and its confidence, not the raw yes
@@ -639,15 +770,8 @@ fn render_answers_with(
                 verdict,
                 colors.magnitude(&value, prob)
             ));
-        } else if let Some(score) = answer.get("score").and_then(Value::as_u64) {
-            // Show the preset's level label when the question has levels; fall
-            // back to the raw index. The colour hint still normalizes against
-            // a nominal 5-point scale.
-            let label = score_label(levels.get(id), score);
-            out.push_str(&format!(
-                "  score: {}\n",
-                colors.magnitude(&label, score as f64 / 5.0)
-            ));
+        } else if let Some(score) = score_value(answer) {
+            out.push_str(&score_line(score));
         } else if let Some(prob) = answer.get("prob").and_then(Value::as_f64) {
             let value = format!("{:>8.2}%", prob * 100.0);
             out.push_str(&format!("  {}\n", colors.magnitude(&value, prob)));
@@ -897,7 +1021,12 @@ fn tally_eval(
                     index: i + 1,
                     input: r.input.clone(),
                     question: q.clone(),
-                    expected: prob_key_label(qlevels, &expected_value(want).unwrap_or_default()),
+                    // An unusable expected value is shown as written, so the
+                    // report points at the dataset instead of an empty word.
+                    expected: prob_key_label(
+                        qlevels,
+                        &expected_value(want).unwrap_or_else(|| want.to_string()),
+                    ),
                     got: prob_key_label(
                         qlevels,
                         &answer_value(answer).unwrap_or_else(|| "<missing>".to_string()),
@@ -1369,6 +1498,77 @@ instructions = "A human must handle this."
         assert!(out.contains("Minor"));
         assert!(out.contains("Critical"));
         assert!(out.contains("62.00%"));
+    }
+
+    #[test]
+    fn render_answers_labels_a_float_score_with_the_nearest_level() {
+        // A raw model float is not a bare JSON dump: nearest level + raw value.
+        let response = json!({"answers": {"severity": {"type": "score", "score": 1.5807}}});
+        let answers = extract_answers(&response);
+        let out = render_answers(&answers, &severity_preset(), false, ColorMode::off());
+        assert!(out.contains("score: Serious (1.58)"), "{out}");
+        assert!(!out.contains('{'));
+        // Without levels the raw value is shown.
+        let out = render_answers(&answers, &bare_preset(), false, ColorMode::off());
+        assert!(out.contains("score: 1.58"), "{out}");
+        // Past the last level, the label stays on the last level.
+        let preset = severity_preset();
+        let levels = &preset.questions["severity"].levels;
+        assert_eq!(score_text(Some(levels), 4.6), "Critical (4.60)");
+    }
+
+    #[test]
+    fn render_answers_score_with_probabilities_marks_and_states_the_level() {
+        let response = json!({
+            "answers": {
+                "severity": {
+                    "type": "score",
+                    "score": 3,
+                    "probabilities": {"0": 0.1, "3": 0.7, "4": 0.2}
+                }
+            }
+        });
+        let answers = extract_answers(&response);
+        let out = render_answers(&answers, &severity_preset(), false, ColorMode::off());
+        assert!(out.contains("*Severe"), "{out}");
+        assert!(!out.contains("*Critical"));
+        assert!(out.contains("score: Severe"), "{out}");
+    }
+
+    #[test]
+    fn answer_value_rounds_a_float_score() {
+        assert_eq!(
+            answer_value(&json!({"type": "score", "score": 1.5807})),
+            Some("2".to_string())
+        );
+        assert!(answer_matches(&json!({"score": 1.5807}), &json!(2)));
+        assert_eq!(answer_value(&json!({"type": "score", "score": -1.0})), None);
+    }
+
+    #[test]
+    fn preset_names_cannot_escape_the_preset_directories() {
+        for name in ["", "../rone", "a/b", "a\\b", ".hidden"] {
+            assert!(validate_preset_name(name).is_err(), "{name:?}");
+            assert!(load_preset_with_source(name).is_err(), "{name:?}");
+        }
+        assert!(validate_preset_name("triage").is_ok());
+        assert!(validate_preset_name("l'intent v2").is_ok());
+    }
+
+    #[test]
+    fn find_preset_takes_the_first_directory_that_holds_the_name() {
+        let tmp = std::env::temp_dir().join(format!("rone-find-preset-{}", std::process::id()));
+        let (first, second) = (tmp.join("first"), tmp.join("second"));
+        for dir in [&first, &second] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(second.join("a.toml"), "").unwrap();
+        let chain = vec![first.clone(), second.clone()];
+        assert_eq!(find_preset("a", &chain), Some(second.join("a.toml")));
+        std::fs::write(first.join("a.toml"), "").unwrap();
+        assert_eq!(find_preset("a", &chain), Some(first.join("a.toml")));
+        assert_eq!(find_preset("ghost", &chain), None);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -1849,6 +2049,55 @@ instructions = "A human must handle this."
     }
 
     #[test]
+    fn answer_matches_noul_against_a_boolean() {
+        assert!(answer_matches(&json!({"noul": 0.2}), &json!(false)));
+        assert!(answer_matches(&json!({"noul": 0.8}), &json!(true)));
+        assert!(!answer_matches(&json!({"noul": 0.8}), &json!(false)));
+    }
+
+    #[test]
+    fn render_eval_report_shows_an_unusable_expected_value_as_written() {
+        let results = vec![EvalResult {
+            input: "hello".to_string(),
+            expected: BTreeMap::from([("a".to_string(), json!(["x"]))]),
+            answers: BTreeMap::from([("a".to_string(), json!({"choice": "x"}))]),
+        }];
+        let report = render_eval_report(&results, &bare_preset(), false, ColorMode::off());
+        assert!(report.contains("a: expected [\"x\"], got x"), "{report}");
+    }
+
+    #[test]
+    fn parse_endpoint_response_reports_the_status_before_the_body() {
+        let url = "http://x/v1/systemone";
+        // A non-JSON error page keeps its status.
+        let err = parse_endpoint_response(url, false, "401 Unauthorized", "<html>nope</html>")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "server returned 401 Unauthorized: <html>nope</html>");
+        // A JSON error body is shown compact, an empty one is left out.
+        let err = parse_endpoint_response(url, false, "422 X", "{ \"error\": \"bad\" }")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "server returned 422 X: {\"error\":\"bad\"}");
+        let err = parse_endpoint_response(url, false, "502 Bad Gateway", "  ")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "server returned 502 Bad Gateway");
+        // A long error page is cut short.
+        let err = parse_endpoint_response(url, false, "500 X", &"a".repeat(1000))
+            .unwrap_err()
+            .to_string();
+        assert!(err.chars().count() < 340 && err.ends_with('…'));
+        // Success: the JSON body, or a parse error naming the URL.
+        let ok = parse_endpoint_response(url, true, "200 OK", "{\"answers\":{}}").unwrap();
+        assert!(ok["answers"].is_object());
+        let err = parse_endpoint_response(url, true, "200 OK", "not json")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, format!("invalid JSON response from {url}"));
+    }
+
+    #[test]
     fn answer_matches_score_as_number() {
         assert!(answer_matches(&json!({"score": 4}), &json!(4)));
         assert!(!answer_matches(&json!({"score": 4}), &json!(3)));
@@ -1951,9 +2200,46 @@ instructions = "A human must handle this."
     }
 
     #[test]
-    fn is_latest_release_tag_strips_the_leading_v() {
-        assert!(is_latest_release_tag("0.2.1", "v0.2.1"));
-        assert!(is_latest_release_tag("0.2.1", "0.2.1")); // a tag without the leading `v` compares as-is
-        assert!(!is_latest_release_tag("0.2.1", "v0.2.0"));
+    fn is_up_to_date_compares_versions_numerically() {
+        // Same version, with or without the tag's leading `v`.
+        assert!(is_up_to_date("0.2.1", "v0.2.1"));
+        assert!(is_up_to_date("0.2.1", "0.2.1"));
+        // An older build needs the upgrade.
+        assert!(!is_up_to_date("0.2.0", "v0.2.1"));
+        assert!(!is_up_to_date("0.9.0", "v0.10.0"));
+        // A build ahead of the last release is never downgraded.
+        assert!(is_up_to_date("0.2.2", "v0.2.1"));
+        assert!(is_up_to_date("0.10.0", "v0.9.9"));
+        // Anything that is not a plain x.y.z only matches exactly.
+        assert!(is_up_to_date("0.3.0-rc1", "v0.3.0-rc1"));
+        assert!(!is_up_to_date("0.3.0-rc1", "v0.2.0"));
+    }
+
+    #[test]
+    fn load_preset_list_merges_a_comma_separated_list() {
+        let merged = load_preset_list(" triage , severity ").unwrap();
+        let ids: Vec<&str> = merged.questions.keys().map(String::as_str).collect();
+        assert_eq!(ids, vec!["department", "needs_human", "severity"]);
+        assert_eq!(
+            load_preset_list("triage").unwrap(),
+            load_preset("triage").unwrap()
+        );
+        assert!(load_preset_list(" , ").is_err());
+    }
+
+    #[test]
+    fn score_colour_follows_the_question_scale() {
+        // Top of a 2-level scale is red, bottom green — not both "green
+        // because far from 5".
+        let two = preset_of(vec![(
+            "flag",
+            score_question_with_levels(vec!["Low".into(), "High".into()]),
+        )]);
+        let render = |score: u64| {
+            let answers = extract_answers(&json!({"answers": {"flag": {"score": score}}}));
+            render_answers(&answers, &two, false, ColorMode::on())
+        };
+        assert!(render(1).contains("[31mHigh"), "{}", render(1));
+        assert!(render(0).contains("[32mLow"), "{}", render(0));
     }
 }

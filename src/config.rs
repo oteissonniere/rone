@@ -157,14 +157,18 @@ pub fn resolve_target(
         ),
         (None, None) => Profile::default(),
     };
+    // An explicit key follows the same rule as a profile's: literal, or
+    // `env:VAR` read from the environment.
     let api_key = match api_key {
-        Some(k) => Some(k.to_string()),
+        Some(k) => Some(resolve_api_key(k)?),
         None => profile
             .api_key
             .as_deref()
             .map(resolve_api_key)
             .transpose()?,
-    };
+    }
+    // An empty key means "no key": never send an empty `Bearer` header.
+    .filter(|key| !key.is_empty());
     Ok(Target {
         base_url: base_url.map(str::to_string).unwrap_or(profile.base_url),
         model: model.map(str::to_string).unwrap_or(profile.model),
@@ -266,27 +270,81 @@ pub fn config_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
     candidates
 }
 
-/// Load the config file to use. An explicit `--config` path must exist.
-/// Otherwise the first existing candidate is used; `Ok(None)` when none is
-/// found (built-in defaults apply).
+/// The config file in effect: the explicit `--config` path when given,
+/// then `$RONE_CONFIG`, otherwise the first existing default location
+/// (`./rone.toml`, then the user config file); `None` when no config file
+/// exists. A path the user named (`--config`, `$RONE_CONFIG`) is returned
+/// even when the file is missing, so loading it fails loudly.
+pub fn resolve_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
+    let env = std::env::var("RONE_CONFIG").ok();
+    let mut defaults = vec![PathBuf::from("rone.toml")];
+    if let Some(home_config) = config_home() {
+        defaults.push(home_config.join("rone/rone.toml"));
+    }
+    config_path_from(explicit, env.as_deref(), &defaults).map(|(path, _)| path)
+}
+
+/// The rule of [`resolve_config_path`], split out for testing. Returns the
+/// path and where it came from when the user named it (`None` for a default
+/// location, which was checked to exist).
+fn config_path_from(
+    explicit: Option<&Path>,
+    env: Option<&str>,
+    defaults: &[PathBuf],
+) -> Option<(PathBuf, Option<&'static str>)> {
+    if let Some(path) = explicit {
+        return Some((path.to_path_buf(), Some("--config")));
+    }
+    if let Some(path) = env.filter(|path| !path.is_empty()) {
+        return Some((PathBuf::from(path), Some("$RONE_CONFIG")));
+    }
+    defaults
+        .iter()
+        .find(|path| path.is_file())
+        .map(|path| (path.clone(), None))
+}
+
+/// Load the config file to use. A path the user named — `--config` or
+/// `$RONE_CONFIG` — must exist: a typo there is an error, not a silent
+/// fallback to another file. Otherwise the first existing default location is
+/// used; `Ok(None)` when none is found (built-in defaults apply).
 pub fn load_config(explicit: Option<&Path>) -> Result<Option<Config>> {
-    if let Some(p) = explicit {
-        let content = std::fs::read_to_string(p)
-            .with_context(|| format!("failed to read config file {}", p.display()))?;
-        let config =
-            Config::parse(&content).with_context(|| format!("in config file {}", p.display()))?;
-        return Ok(Some(config));
+    let env = std::env::var("RONE_CONFIG").ok();
+    let mut defaults = vec![PathBuf::from("rone.toml")];
+    if let Some(home_config) = config_home() {
+        defaults.push(home_config.join("rone/rone.toml"));
     }
-    for candidate in config_candidates(None) {
-        if candidate.is_file() {
-            let content = std::fs::read_to_string(&candidate)
-                .with_context(|| format!("failed to read config file {}", candidate.display()))?;
-            let config = Config::parse(&content)
-                .with_context(|| format!("in config file {}", candidate.display()))?;
-            return Ok(Some(config));
-        }
+    let Some((path, named_by)) = config_path_from(explicit, env.as_deref(), &defaults) else {
+        return Ok(None);
+    };
+    let content = std::fs::read_to_string(&path).with_context(|| match named_by {
+        Some(source) => format!(
+            "failed to read config file {} (given by {source})",
+            path.display()
+        ),
+        None => format!("failed to read config file {}", path.display()),
+    })?;
+    let config =
+        Config::parse(&content).with_context(|| format!("in config file {}", path.display()))?;
+    Ok(Some(config))
+}
+
+/// Reduce a profile selection to the single profile a command works with.
+/// A comma-separated list (`a,b`) compares profiles, which only `rone ask`
+/// does: elsewhere it is reported as such instead of an "unknown profile
+/// 'a,b'" error.
+pub fn single_profile(profile: Option<String>) -> Result<Option<String>> {
+    let Some(raw) = profile else {
+        return Ok(None);
+    };
+    let mut names = parse_profiles(&raw);
+    if names.len() > 1 {
+        bail!(
+            "several profiles given ('{raw}'): comparing profiles is only supported by \
+             `rone ask`; pick one profile here"
+        );
     }
-    Ok(None)
+    Ok(names.pop())
 }
 
 #[cfg(test)]
@@ -591,6 +649,96 @@ api_key = "env:RONE_TEST_KEY"
             resolve_target(Some(&config), Some("a"), None, None, None, None, None).unwrap();
         assert_eq!(target.api_key, Some("secret".to_string()));
         unsafe { std::env::remove_var("RONE_TEST_KEY") };
+    }
+
+    #[test]
+    fn resolve_target_resolves_env_in_an_explicit_api_key() {
+        let _env = ENV_MUTEX.lock().unwrap();
+        unsafe { std::env::set_var("RONE_TEST_FLAG_KEY", "from-flag-env") };
+        let target = resolve_target(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("env:RONE_TEST_FLAG_KEY"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(target.api_key, Some("from-flag-env".to_string()));
+        unsafe { std::env::remove_var("RONE_TEST_FLAG_KEY") };
+        // A missing variable is an error, not a literal "env:..." token.
+        assert!(
+            resolve_target(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("env:RONE_TEST_FLAG_KEY"),
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_config_path_prefers_the_explicit_path() {
+        let explicit = Path::new("/tmp/explicit.rone.toml");
+        assert_eq!(
+            resolve_config_path(Some(explicit)),
+            Some(explicit.to_path_buf())
+        );
+    }
+
+    #[test]
+    fn config_path_follows_the_documented_precedence() {
+        let dir = std::env::temp_dir().join(format!("rone-cfg-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (missing, present) = (dir.join("missing.toml"), dir.join("present.toml"));
+        std::fs::write(&present, "").unwrap();
+        let defaults = [missing.clone(), present.clone()];
+        let explicit = Path::new("/x/explicit.toml");
+
+        // --config, then $RONE_CONFIG, then the first default that exists.
+        assert_eq!(
+            config_path_from(Some(explicit), Some("/x/env.toml"), &defaults),
+            Some((explicit.to_path_buf(), Some("--config")))
+        );
+        // A named path is kept even when missing, so loading it fails loudly
+        // instead of silently falling through to another file.
+        assert_eq!(
+            config_path_from(None, Some("/x/env.toml"), &defaults),
+            Some((PathBuf::from("/x/env.toml"), Some("$RONE_CONFIG")))
+        );
+        assert_eq!(
+            config_path_from(None, Some(""), &defaults),
+            Some((present.clone(), None))
+        );
+        assert_eq!(config_path_from(None, None, &[missing]), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_profile_refuses_a_comparison_list() {
+        assert_eq!(single_profile(None).unwrap(), None);
+        assert_eq!(
+            single_profile(Some(" a ".into())).unwrap(),
+            Some("a".to_string())
+        );
+        assert_eq!(single_profile(Some(",".into())).unwrap(), None);
+        let err = single_profile(Some("a,b".into())).unwrap_err().to_string();
+        assert!(err.contains("'a,b'") && err.contains("rone ask"), "{err}");
+    }
+
+    #[test]
+    fn resolve_target_treats_an_empty_api_key_as_no_key() {
+        let config = Config::parse("[profiles.a]\napi_key = \"\"").unwrap();
+        let target =
+            resolve_target(Some(&config), Some("a"), None, None, None, None, None).unwrap();
+        assert_eq!(target.api_key, None);
+        let target = resolve_target(None, None, None, None, None, Some(""), None).unwrap();
+        assert_eq!(target.api_key, None);
     }
 
     #[test]

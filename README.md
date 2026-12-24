@@ -186,10 +186,13 @@ and `ghcr.io/oteissonniere/rone:<version>`. The image version tag carries **no
 
 ```bash
 docker run -d --name rone -p 8123:8123 \
-  -e RONE_SERVE_HOST=0.0.0.0 -e RONE_SERVE_TOKEN=change-me \
+  -e RONE_SERVE_TOKEN=change-me \
   -v "$HOME/.config/rone:/home/rone/.config/rone" \
   ghcr.io/oteissonniere/rone:latest
 ```
+
+The image binds `0.0.0.0:8123` by default; `-e RONE_SERVE_PORT=<port>` moves
+the server and its health check together (publish the same port with `-p`).
 
 MCP clients connect to the container over Streamable HTTP, authenticated with
 the same Bearer token:
@@ -361,7 +364,8 @@ live endpoint):
   directory (`~/.config/rone/presets`, honoring `XDG_CONFIG_HOME`), then from
   `presets/` next to the `rone` executable (so an installed binary finds its
   presets).
-- **Composable presets**: `--preset a,b` (in `ask`) merges the questions of
+- **Composable presets**: `--preset a,b` (in `ask`, `batch`, `eval` and the
+  MCP tools) merges the questions of
   several presets into one `/v1/systemone` request. A question id defined in
   several presets is accepted only when the definitions are identical (the
   same question, deduplicated); conflicting definitions are a clear error.
@@ -375,8 +379,9 @@ live endpoint):
   array of levels for `score` — as the endpoint expects.
 - **Readable output**: a probability table (`*` marks the chosen option) and a
   `--json` mode for scripts. A `score` answer shows the preset's level label
-  (e.g. `score: Critical`) instead of the raw index, and a probability
-  distribution over the levels is labeled the same way; this applies to `ask`,
+  (e.g. `score: Critical`) instead of the raw index — a raw float score shows
+  the nearest level plus the value (`score: Serious (1.58)`) — and a
+  probability distribution over the levels is labeled the same way; this applies to `ask`,
   `batch`, `eval`, the MCP tools and the web console. Every answer that
   carries a confidence — a `choice` pick, or a `noul`/probability value — is
   followed by a `confidence:` line in `ask`, `batch` and profile comparison,
@@ -401,7 +406,8 @@ live endpoint):
   it; in comparison mode one block is printed per profile.
 - **Batch mode**: `rone batch` runs the same preset over many inputs (one
   state per line, from `--file` or stdin); `--json` emits an array of
-  `{"input", "answers"}` objects for scripts.
+  `{"input", "answers"}` objects for scripts. If a request fails mid-run, the
+  answers already obtained are still printed before the error.
 - **Eval mode**: `rone eval` runs a preset over a labeled dataset (a JSON
   array of `{"input", "expected"}` objects, from `--file` or stdin) and
   reports per-question accuracy plus the list of misses, so you can check
@@ -415,18 +421,22 @@ live endpoint):
   hidden, `env:VAR` references are shown). Passing a comma-separated list
   (`--profile a,b`) sends the same preset to each listed profile and renders
   their answers side by side, one labeled block per profile; JSON mode emits
-  an array of `{profile, model, answers}` objects.
+  an array of `{profile, model, answers}` objects. Comparison is an `ask`
+  feature: the other commands take a single profile and say so when given a
+  list.
 - **MCP server mode**: `rone mcp` serves the presets as MCP tools over stdio
   (`list_presets`, `list_profiles`, `ask`, `batch`), so AI agents can call
   them; tool calls accept the same profiles as the CLI commands (via a
   `profile` argument or the `RONE_PROFILE` environment variable).
 - **Model listing**: `rone models` queries the `/models` endpoint of the
   selected profile (or `--base-url`) and lists the available models, one per
-  line (bold id, name and description when the server sends them); the
-  profile's `api_key` and `timeout` are honored.
+  line (the display name in bold — the model id when the server sends no
+  name — followed by the description when there is one); the profile's
+  `api_key` and `timeout` are honored.
 - **Self-upgrade**: `rone upgrade` detects how rone itself was installed
   (installer script or Homebrew) by resolving the executable's symlinks; for a
-  script install it re-runs `scripts/install.sh` from GitHub, for a brew
+  script install it re-runs `scripts/install.sh` from GitHub (unless the
+  running version is already the latest release, or newer), for a brew
   install it prints `brew upgrade rone` without touching brew's installs.
 - **Mock server** (`src/bin/mock_server.rs`): a local
   `/v1/systemone`-compatible endpoint with deterministic answers (a pure
@@ -531,6 +541,10 @@ Rone reads an optional TOML config file to define named **profiles** — a
 3. `./rone.toml` (current directory)
 4. `~/.config/rone/rone.toml` (or `$XDG_CONFIG_HOME/rone/rone.toml`)
 
+A path you name yourself (`--config` or `$RONE_CONFIG`) must exist: a missing
+file is an error, not a silent fallback to the next location. An empty
+`api_key` counts as no key.
+
 If none exists, rone uses its built-in defaults (`http://localhost:1234/v1`,
 model `laya`).
 
@@ -618,8 +632,11 @@ Optional arguments:
 - `min_confidence` (0..1): when any answer falls below it, the call is
   flagged `isError` and prefixed with a per-answer warning — the answers
   themselves are still returned, so the agent can decide what to do with them.
+  With `json: true` the warnings come as a second text block, so the first
+  block stays valid JSON.
 - `model` / `base_url`: override the profile's model and base_url for that
-  call only.
+  call only. The profile's `api_key` is **not** sent to an overridden
+  `base_url`: a key only ever goes to its own profile's endpoint.
 - `profile`: a profile name from `rone.toml`; it provides the call with
   `base_url`, `model`, `min_confidence`, `api_key` and `timeout`.
 - `json: true`: machine-readable JSON instead of the rendered table.
@@ -725,6 +742,11 @@ RONE_SERVE_HOST=0.0.0.0 RONE_SERVE_PORT=9000 rone serve   # same via environment
 - On API routes and the MCP endpoint, the token (if set) is required as
   `Authorization: Bearer` or, for the dashboard, via the HttpOnly `rone_token`
   cookie set by `POST /api/login`.
+- Without a token (open loopback access), rone only answers requests whose
+  `Host` is the loopback address and whose `Origin`, when present, is the
+  console itself — another web page open in your browser cannot drive the
+  server (`403`). `POST /mcp` requires `Content-Type: application/json`
+  (`415` otherwise).
 - The console also serves the MCP server over Streamable HTTP at `POST /mcp`
   (see [MCP server](#mcp-server) below): the same four tools, stateless, one
   JSON-RPC message per request. `GET /mcp` answers `405` and `DELETE /mcp` is
@@ -734,15 +756,24 @@ The console shows the active config and presets (`GET /api/state`), profiles
 (`GET /api/profiles`) and presets (`GET /api/presets`, `GET /api/presets/{name}`),
 edits profiles and presets (`POST /api/profiles`, `DELETE /api/profiles/{name}`,
 `POST /api/presets`, `DELETE /api/presets/{name}`) and runs a test request
-through the same chain as `rone ask` (`POST /api/test`, with `dry_run` and
-`latency`); results respect `min_confidence` with a `200` + warning body below
+through the same chain as `rone ask` (`POST /api/test`, with `dry_run`,
+`latency` and optional `vars` for `{{name}}` placeholders); results respect `min_confidence` with a `200` + warning body below
 threshold, `404` for an unknown preset, and `400`/`502` for invalid input and
 an unreachable endpoint. `POST /api/logout` clears the login cookie.
 
 Writes go to the user config location only — `~/.config/rone/rone.toml` for
 profiles and `~/.config/rone/presets/` for presets — never to the versioned
 repository files. Presets bundled with rone are read-only in the editor (a
-copy in the user directory shadows them).
+copy in the user directory shadows them). In `POST /api/profiles`, a field
+left out keeps the profile's current value; `min_confidence` and `timeout`
+are cleared with an explicit `null` (in the console: load the profile with ✎,
+then empty the field). The editor always shows the file
+the preset search chain resolves, i.e. the one `rone ask` and the Test Lab
+load. The console refuses (`409`) a write that could not take effect: a
+preset whose name already exists in the working directory's `presets/`
+(which comes first in the chain), or a profile while another config file
+(`--config`, `$RONE_CONFIG`, `./rone.toml`) takes precedence over the user
+one. `rone --config <path> serve` shows the profiles of that file.
 
 ## Related projects
 

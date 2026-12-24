@@ -25,12 +25,14 @@
 //!
 //! Guards: binding a non-loopback address requires a token (`--token` or the
 //! `RONE_SERVE_TOKEN` environment variable); every `/api/*` and `/mcp` route
-//! then checks the `Authorization: Bearer <token>` header. Writes always target the user
+//! then checks the `Authorization: Bearer <token>` header. Without a token
+//! (open loopback access), requests must target the loopback host and, when
+//! they carry an `Origin`, come from the console's own origin — so another
+//! web page cannot drive the server. Writes always target the user
 //! config location, never the versioned repository files; presets bundled
 //! with rone are read-only (a local copy shadows them instead).
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,12 +40,13 @@ use std::time::{Duration, Instant};
 use crate::mcp;
 use axum::{
     Router,
-    extract::{Path, State},
+    extract::{Path, Request, State},
     http::{
         HeaderMap, StatusCode,
-        header::{ALLOW, SET_COOKIE},
+        header::{ALLOW, CONTENT_TYPE, HOST, ORIGIN, SET_COOKIE},
         request::Parts,
     },
+    middleware::{self, Next},
     response::{Html, IntoResponse, Json, Response},
     routing::{delete, get, post},
 };
@@ -52,10 +55,13 @@ use serde_json::{Value, json};
 
 use anyhow::{Context, Result, bail};
 
-use rone::config::{Config, Profile, config_home, load_config, resolve_target};
+use rone::config::{
+    Config, Profile, config_home, load_config, resolve_config_path, resolve_target,
+};
 use rone::{
-    below_threshold, build_request, extract_answers, level_label, list_presets,
-    load_preset_with_source, parse_preset, preset_dirs, read_state, score_levels, validate,
+    below_threshold, build_request, extract_answers, find_preset, level_label, list_presets,
+    load_preset_file, load_preset_with_source, parse_endpoint_response, parse_preset, preset_dirs,
+    read_state, score_levels, validate, validate_preset_name,
 };
 
 /// What the console currently shows: the active config and preset names.
@@ -75,6 +81,9 @@ struct AppState {
     auth_required: bool,
     /// Bearer token required on every `/api/*` route, if any.
     pub token: Option<String>,
+    /// The explicit `--config` path, if any: decides which config file is in
+    /// effect, and so whether profile writes to the user file are visible.
+    config_path: Option<PathBuf>,
 }
 
 /// Marker trait so the auth extractor can read `AppState` from the router state.
@@ -221,6 +230,7 @@ const INDEX_HTML: &str = r###"<!doctype html>
   .warn { color:var(--danger); margin-top:12px; }
   pre { max-width:100%; padding:16px; overflow:auto; border:1px solid var(--line); border-radius:10px; background:#f3f4ef; color:#273b32; font:12px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace; }
   textarea.editor { display:block; width:100%; min-height:220px; resize:vertical; font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  textarea.editor.vars { min-height:72px; margin-top:10px; }
   #preset-editor { margin-top:16px; }
   #preset-name { min-width:min(320px,100%); }
   #test-form { display:flex; flex-wrap:wrap; align-items:flex-end; gap:0 12px; margin-bottom:12px; }
@@ -289,7 +299,7 @@ const INDEX_HTML: &str = r###"<!doctype html>
   <label><span>api_key</span> <input name="api_key" placeholder="plain or env:VAR" data-i18n-placeholder="api_key_placeholder"></label>
   <button type="submit" data-i18n="profile_submit">Add / update</button>
 </form>
-<p class="muted" data-i18n="profiles_hint">Writes go to ~/.config/rone/rone.toml — omitted fields keep their existing value (the API key is never erased).</p>
+<p class="muted" data-i18n="profiles_hint">Writes go to ~/.config/rone/rone.toml — omitted fields keep their existing value (the API key is never erased). Use ✎ to load a profile into the form; emptying min_confidence or timeout then clears it.</p>
 </section>
 
 <section>
@@ -315,6 +325,8 @@ const INDEX_HTML: &str = r###"<!doctype html>
   <label class="muted"><input id="test-dry-run" type="checkbox"> <span data-i18n="dryrun_label">dry-run (do not send the request)</span></label>
 </form>
 <textarea id="test-text" class="editor"></textarea>
+<details><summary data-i18n="vars_summary">Variables ({{name}} placeholders)</summary>
+<textarea id="test-vars" class="editor vars" placeholder="name=value (one per line)" data-i18n-placeholder="vars_placeholder"></textarea></details>
 <div id="test-result"></div>
 </section>
 
@@ -344,7 +356,7 @@ const I18N = {
     label_name: 'name',
     api_key_placeholder: 'plain or env:VAR',
     profile_submit: 'Add / update',
-    profiles_hint: 'Writes go to ~/.config/rone/rone.toml — omitted fields keep their existing value (the API key is never erased).',
+    profiles_hint: 'Writes go to ~/.config/rone/rone.toml — omitted fields keep their existing value (the API key is never erased). Use ✎ to load a profile into the form; emptying min_confidence or timeout then clears it.',
     presets: 'Presets',
     preset_save: 'Save',
     preset_delete: 'Delete (user copy)',
@@ -377,6 +389,10 @@ const I18N = {
     chip_user: 'user',
     err_http: 'HTTP',
     btn_delete_profile: 'Delete profile',
+    btn_edit_profile: 'Edit profile',
+    vars_summary: 'Variables ({{name}} placeholders)',
+    vars_placeholder: 'name=value (one per line)',
+    err_var: 'invalid variable (expected NAME=VALUE):',
     lang_group_aria: 'Language'
   },
   fr: {
@@ -393,7 +409,7 @@ const I18N = {
     label_name: 'nom',
     api_key_placeholder: 'plain ou env:VAR',
     profile_submit: 'Ajouter / modifier',
-    profiles_hint: 'Écriture dans ~/.config/rone/rone.toml — les champs omis gardent leur valeur existante (la clé API n\'est jamais effacée).',
+    profiles_hint: 'Écriture dans ~/.config/rone/rone.toml — les champs omis gardent leur valeur existante (la clé API n\'est jamais effacée). Utilisez ✎ pour charger un profil dans le formulaire ; vider min_confidence ou timeout l\'efface alors.',
     presets: 'Presets',
     preset_save: 'Enregistrer',
     preset_delete: 'Supprimer (copy user)',
@@ -426,6 +442,10 @@ const I18N = {
     chip_user: 'user',
     err_http: 'HTTP',
     btn_delete_profile: 'Supprimer le profil',
+    btn_edit_profile: 'Modifier le profil',
+    vars_summary: 'Variables (placeholders {{name}})',
+    vars_placeholder: 'nom=valeur (une par ligne)',
+    err_var: 'variable invalide (NOM=VALEUR attendu) :',
     lang_group_aria: 'Langue'
   }
 };
@@ -458,7 +478,7 @@ document.getElementById('lang-fr').onclick = () => setLang('fr');
 let STATE = null;
 let selectedPreset = null;
 
-function esc(s) { return String(s).replace(/[<>&]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c])); }
+function esc(s) { return String(s).replace(/[<>&"']/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[c])); }
 function dash(v) { return v == null ? '—' : esc(String(v)); }
 function showErr(msg) { document.getElementById('err').textContent = msg; }
 
@@ -498,8 +518,9 @@ function renderProfiles(s) {
     const mark = p.default ? ' *' : '';
     html += '<tr><td>' + esc(p.name + mark) + '</td><td>' + esc(p.base_url) + '</td><td>' + esc(p.model)
       + '</td><td>' + dash(p.min_confidence) + '</td><td>' + dash(p.timeout) + '</td>'
-      + '<td><button onclick="setDefaultProfile(\'' + esc(p.name) + '\')">' + t('btn_default') + '</button> '
-      + '<button onclick="deleteProfile(\'' + esc(p.name) + '\')" aria-label="' + esc(t('btn_delete_profile')) + '" title="' + esc(t('btn_delete_profile')) + '">✕</button></td></tr>';
+      + '<td><button data-name="' + esc(p.name) + '" onclick="setDefaultProfile(this.dataset.name)">' + t('btn_default') + '</button> '
+      + '<button data-name="' + esc(p.name) + '" onclick="editProfile(this.dataset.name)" aria-label="' + esc(t('btn_edit_profile')) + '" title="' + esc(t('btn_edit_profile')) + '">✎</button> '
+      + '<button data-name="' + esc(p.name) + '" onclick="deleteProfile(this.dataset.name)" aria-label="' + esc(t('btn_delete_profile')) + '" title="' + esc(t('btn_delete_profile')) + '">✕</button></td></tr>';
   }
   html += '</table>';
   if (s.default_profile) html += '<p class="muted">' + t('default_note') + esc(s.default_profile) + ')</p>';
@@ -516,6 +537,25 @@ async function setDefaultProfile(name) {
   try { await api('/api/profiles', 'POST', body); refresh(); } catch (e) { showErr(e.message); }
 }
 
+// The profile currently loaded in the form by the edit button. Only then do
+// empty min_confidence / timeout fields mean "clear": for a name typed by
+// hand, empty fields keep whatever the profile already has.
+let editingProfile = null;
+
+function editProfile(name) {
+  const p = STATE.profiles.find(x => x.name === name);
+  if (!p) return;
+  const el = document.getElementById('profile-form').elements;
+  el.namedItem('name').value = p.name;
+  el.namedItem('base_url').value = p.base_url || '';
+  el.namedItem('model').value = p.model || '';
+  el.namedItem('min_confidence').value = p.min_confidence != null ? p.min_confidence : '';
+  el.namedItem('timeout').value = p.timeout != null ? p.timeout : '';
+  el.namedItem('api_key').value = '';
+  editingProfile = p.name;
+  el.namedItem('base_url').focus();
+}
+
 async function deleteProfile(name) {
   try { await api('/api/profiles/' + encodeURIComponent(name), 'DELETE'); refresh(); } catch (e) { showErr(e.message); }
 }
@@ -526,16 +566,19 @@ document.getElementById('profile-form').addEventListener('submit', async e => {
   const body = { name: f.name };
   if (f.base_url) body.base_url = f.base_url;
   if (f.model) body.model = f.model;
+  const editing = f.name === editingProfile;
   if (f.min_confidence !== '' && !Number.isNaN(Number(f.min_confidence))) body.min_confidence = Number(f.min_confidence);
+  else if (editing && f.min_confidence === '') body.min_confidence = null;
   if (f.timeout !== '' && !Number.isNaN(Number(f.timeout))) body.timeout = Number(f.timeout);
+  else if (editing && f.timeout === '') body.timeout = null;
   if (f.api_key) body.api_key = f.api_key;
-  try { await api('/api/profiles', 'POST', body); refresh(); } catch (err) { showErr(err.message); }
+  try { await api('/api/profiles', 'POST', body); editingProfile = null; e.target.reset(); refresh(); } catch (err) { showErr(err.message); }
 });
 
 function renderPresetList(s) {
   const copies = s.user_copies || [];
   document.getElementById('preset-list').innerHTML = s.presets.map(n =>
-    '<span class="chip' + (n === selectedPreset ? ' selected' : '') + '" onclick="selectPreset(\'' + esc(n) + '\')">' + esc(n)
+    '<span class="chip' + (n === selectedPreset ? ' selected' : '') + '" data-name="' + esc(n) + '" onclick="selectPreset(this.dataset.name)">' + esc(n)
       + (copies.includes(n) ? '<span class="chip-badge">' + esc(t('chip_user')) + '</span>' : '') + '</span>'
   ).join('');
 }
@@ -614,7 +657,16 @@ document.getElementById('test-form').addEventListener('submit', async e => {
   const prof = document.getElementById('test-profile').value;
   if (prof) body.profile = prof;
   body.dry_run = document.getElementById('test-dry-run').checked;
-  try { renderTestResult(await api('/api/test', 'POST', body)); } catch (err) { showErr(err.message); }
+  const vars = {};
+  for (const raw of document.getElementById('test-vars').value.split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    const eq = line.indexOf('=');
+    if (eq < 1) { showErr(t('err_var') + ' ' + line); return; }
+    vars[line.slice(0, eq).trim()] = line.slice(eq + 1);
+  }
+  if (Object.keys(vars).length) body.vars = vars;
+  try { renderTestResult(await api('/api/test', 'POST', body)); showErr(''); } catch (err) { showErr(err.message); }
 });
 
 function renderTestResult(r) {
@@ -684,9 +736,80 @@ refresh();
 </body>
 </html>"###;
 
-/// Whether `host` points at the local machine.
+/// Whether `host` points at the local machine: the exact name `localhost`,
+/// or a literal loopback IP address (`127.0.0.0/8`, `::1`, bracketed or not).
+/// The address is parsed, never prefix-matched: `127.evil.com` is a foreign
+/// name that may resolve to loopback, not a loopback host.
 fn is_loopback(host: &str) -> bool {
-    host == "localhost" || host == "::1" || host.starts_with("127.")
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The host part of a `Host` header or URL authority (`host`, `host:port`,
+/// `[v6]`, `[v6]:port`), without the port.
+fn authority_host(authority: &str) -> &str {
+    if authority.starts_with('[') {
+        return authority
+            .find(']')
+            .map_or(authority, |end| &authority[..=end]);
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => authority,
+    }
+}
+
+/// Whether a request may be served when no token protects the console (open
+/// loopback access). Two browser attacks are refused:
+/// - DNS rebinding: the `Host` header must name the local machine, not a
+///   foreign name that happens to resolve to it;
+/// - cross-site requests: an `Origin` header, when present, must be the
+///   console's own origin (the same authority as `Host`).
+///
+/// Non-browser clients send no `Origin` and are not affected.
+fn open_access_allowed(host: Option<&str>, origin: Option<&str>) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
+    if !is_loopback(authority_host(host)) {
+        return false;
+    }
+    match origin {
+        None => true,
+        Some(origin) => origin
+            .split_once("://")
+            .is_some_and(|(_, authority)| authority.eq_ignore_ascii_case(host)),
+    }
+}
+
+/// Middleware in front of every route: with a token configured, the token
+/// (header or SameSite cookie) is the protection; without one, only requests
+/// that [`open_access_allowed`] accepts go through.
+async fn origin_guard(State(app): State<AppState>, request: Request, next: Next) -> Response {
+    if app.token.is_none() {
+        let header = |name| {
+            request
+                .headers()
+                .get(name)
+                .and_then(|value: &axum::http::HeaderValue| value.to_str().ok())
+        };
+        let host = header(HOST).or_else(|| request.uri().authority().map(|a| a.as_str()));
+        if !open_access_allowed(host, header(ORIGIN)) {
+            return (
+                StatusCode::FORBIDDEN,
+                "request refused: without a token, rone serve only answers its own loopback origin\n",
+            )
+                .into_response();
+        }
+    }
+    next.run(request).await
 }
 
 /// The JSON document for one profile. API keys are deliberately excluded:
@@ -729,7 +852,10 @@ fn state_payload(snap: &Snapshot, auth_required: bool) -> Value {
     build_state(snap.config.as_ref(), &snap.presets, auth_required)
 }
 
-/// JSON error body shared by the write routes.
+/// JSON error body shared by the write routes. Handlers pass the whole cause
+/// chain of an error (`{err:#}`), so the console says why a preset or profile
+/// was rejected — the TOML line, the offending value — not only which step
+/// failed.
 fn error_response(status: StatusCode, message: &str) -> (StatusCode, Json<Value>) {
     (status, Json(json!({"error": message})))
 }
@@ -742,19 +868,10 @@ fn refresh_presets(app: &AppState) {
     }
 }
 
-/// Validate a preset name: non-empty and a single file name, so it can never
-/// escape the user preset directory.
-fn valid_preset_name(name: &str) -> Result<()> {
-    if name.is_empty() || name.starts_with('.') || name.contains('/') || name.contains('\\') {
-        bail!("invalid preset name '{name}'");
-    }
-    Ok(())
-}
-
 /// Validate a new preset source with the exact same rules as file presets:
 /// TOML parsing plus [`validate`].
 fn build_new_preset(name: &str, source: &str) -> Result<()> {
-    valid_preset_name(name)?;
+    validate_preset_name(name)?;
     let preset = parse_preset(source)?;
     validate(&preset)?;
     Ok(())
@@ -799,6 +916,19 @@ fn write_preset_file(dir: &StdPath, name: &str, source: &str) -> Result<()> {
     Ok(())
 }
 
+/// The directory that would hide a user-directory preset called `name`: a
+/// directory earlier than `user_dir` in the search chain (the working
+/// directory's `presets/`) that already holds `<name>.toml`. Writing the user
+/// copy would then change nothing, since the earlier file keeps being loaded.
+fn shadowing_dir(chain: &[PathBuf], user_dir: &StdPath, name: &str) -> Option<PathBuf> {
+    let file = format!("{name}.toml");
+    chain
+        .iter()
+        .take_while(|dir| dir.as_path() != user_dir)
+        .find(|dir| dir.join(&file).is_file())
+        .cloned()
+}
+
 /// Outcome of deleting a preset from the user directory only.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum DeleteOutcome {
@@ -834,8 +964,9 @@ struct PresetBody {
 }
 
 /// Body of `POST /api/profiles`: upsert one profile into the user config.
-/// Omitted fields fall back to the built-in profile defaults; `default: true`
-/// also makes this profile the default one.
+/// Omitted fields keep the existing profile's values (built-in defaults for a
+/// new profile); `min_confidence` and `timeout` can be cleared with an
+/// explicit `null`; `default: true` also makes this profile the default one.
 #[derive(Deserialize)]
 struct ProfileBody {
     name: String,
@@ -843,14 +974,27 @@ struct ProfileBody {
     base_url: Option<String>,
     #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
-    min_confidence: Option<f64>,
+    /// Absent keeps the existing value, `null` clears it, a number sets it.
+    #[serde(default, deserialize_with = "present")]
+    min_confidence: Option<Option<f64>>,
     #[serde(default)]
     api_key: Option<String>,
-    #[serde(default)]
-    timeout: Option<u64>,
+    /// Absent keeps the existing value, `null` clears it, a number sets it.
+    #[serde(default, deserialize_with = "present")]
+    timeout: Option<Option<u64>>,
     #[serde(default)]
     default: bool,
+}
+
+/// Deserialize a field that was present in the body, `null` included: with
+/// `#[serde(default)]`, an absent field stays `None` (keep), while `null`
+/// becomes `Some(None)` (clear) and a value `Some(Some(value))` (set).
+fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// Validate a profile name: bare TOML key characters only.
@@ -869,6 +1013,7 @@ fn valid_profile_name(name: &str) -> Result<()> {
 /// the default profile. Fields omitted from the body keep the existing
 /// profile's values (an API key can thus never be wiped by the console),
 /// falling back to the built-in defaults when there is nothing to keep.
+/// `min_confidence` and `timeout` are cleared by an explicit `null`.
 fn upsert_profile(config: &mut Config, body: &ProfileBody) -> Profile {
     use rone::config::{DEFAULT_BASE_URL, DEFAULT_MODEL};
     let existing = config.profiles.get(&body.name);
@@ -883,14 +1028,18 @@ fn upsert_profile(config: &mut Config, body: &ProfileBody) -> Profile {
             .clone()
             .or_else(|| existing.map(|p| p.model.clone()))
             .unwrap_or_else(|| DEFAULT_MODEL.to_string()),
-        min_confidence: body
-            .min_confidence
-            .or_else(|| existing.and_then(|p| p.min_confidence)),
+        min_confidence: match body.min_confidence {
+            Some(given) => given,
+            None => existing.and_then(|p| p.min_confidence),
+        },
         api_key: body
             .api_key
             .clone()
             .or_else(|| existing.and_then(|p| p.api_key.as_ref().cloned())),
-        timeout: body.timeout.or_else(|| existing.and_then(|p| p.timeout)),
+        timeout: match body.timeout {
+            Some(given) => given,
+            None => existing.and_then(|p| p.timeout),
+        },
     };
     config.profiles.insert(body.name.clone(), profile.clone());
     if body.default {
@@ -916,6 +1065,71 @@ fn user_config_path() -> Result<PathBuf> {
     Ok(home.join("rone").join("rone.toml"))
 }
 
+/// Whether two paths name the same file (symlinks and relative paths
+/// resolved when the files exist).
+fn same_file(a: &StdPath, b: &StdPath) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// Check that a profile write to the user config file would take effect:
+/// `effective` is the config file rone actually loads. When it is another
+/// file (`--config`, `$RONE_CONFIG`, `./rone.toml`), a write to the user file
+/// would be invisible, so it is refused with an explanation instead.
+fn check_profile_write(effective: Option<&StdPath>, user: &StdPath) -> Result<()> {
+    match effective {
+        Some(path) if !same_file(path, user) => bail!(
+            "profiles are loaded from {}, which takes precedence over the user config file {}: \
+             edit that file directly",
+            path.display(),
+            user.display()
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Apply one change to the user config file and refresh the snapshot.
+///
+/// The change is applied to the user file as it is on disk right now — never
+/// to the startup snapshot, which may come from another file and would
+/// overwrite the user's own profiles. The snapshot lock is held for the whole
+/// read-modify-write, so concurrent edits cannot lose each other's changes.
+fn edit_user_config(
+    app: &AppState,
+    edit: impl FnOnce(&mut Config) -> Result<(), (StatusCode, String)>,
+) -> Result<(), (StatusCode, String)> {
+    let internal = |err: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}"));
+    let mut snap = app.snap.lock().expect("snapshot lock poisoned");
+    let path = user_config_path().map_err(internal)?;
+    let effective = resolve_config_path(app.config_path.as_deref());
+    check_profile_write(effective.as_deref(), &path)
+        .map_err(|err| (StatusCode::CONFLICT, format!("{err:#}")))?;
+    let mut config = if path.is_file() {
+        std::fs::read_to_string(&path)
+            .with_context(|| format!("failed to read {}", path.display()))
+            .and_then(|content| Config::parse(&content))
+            .map_err(internal)?
+    } else {
+        Config::default()
+    };
+    edit(&mut config)?;
+    // A value the config rules reject is the caller's mistake (400), not a
+    // server failure: checked before anything is written.
+    validate_config(&config).map_err(|err| (StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    save_config_file(&path, &config).map_err(internal)?;
+    snap.config = Some(config);
+    Ok(())
+}
+
+/// Run a config through the standard validation (`Config::parse` on its TOML
+/// form): confidence ranges, `default_profile` naming an existing profile.
+fn validate_config(config: &Config) -> Result<()> {
+    let content = toml::to_string(config).context("failed to serialize config")?;
+    Config::parse(&content).map(|_| ())
+}
+
 /// Serialize a config to TOML, re-parse it through the standard validation
 /// (`Config::parse`), and write it to `path`, creating parent directories
 /// when needed.
@@ -934,7 +1148,12 @@ fn save_config_file(path: &StdPath, config: &Config) -> Result<()> {
 ///
 /// Defaults: host `127.0.0.1`, port 8123. Binding a non-loopback address
 /// requires a token; every `/api/*` route then demands it as a Bearer header.
-pub async fn serve(host: Option<String>, port: Option<u16>, token: Option<String>) -> Result<()> {
+pub async fn serve(
+    config_path: Option<PathBuf>,
+    host: Option<String>,
+    port: Option<u16>,
+    token: Option<String>,
+) -> Result<()> {
     let host = host.unwrap_or_else(|| "127.0.0.1".to_string());
     let port = port.unwrap_or(8123);
     let auth_required = !is_loopback(&host);
@@ -945,7 +1164,7 @@ pub async fn serve(host: Option<String>, port: Option<u16>, token: Option<String
         );
     }
 
-    let config = load_config(None)?;
+    let config = load_config(config_path.as_deref())?;
     let presets = list_presets()?;
     let app = AppState {
         snap: Arc::new(Mutex::new(Snapshot {
@@ -954,26 +1173,28 @@ pub async fn serve(host: Option<String>, port: Option<u16>, token: Option<String
         })),
         auth_required,
         token,
+        config_path,
     };
 
-    let addr: SocketAddr = format!("{host}:{port}")
-        .parse()
-        .with_context(|| format!("invalid address '{host}:{port}'"))?;
-    let listener = tokio::net::TcpListener::bind(addr)
+    // Bind by (host, port) so names (`localhost`) and bare IPv6 addresses
+    // (`::1`, or bracketed `[::1]`) work, not only `ip:port` literals.
+    let bind_host = host.trim_start_matches('[').trim_end_matches(']');
+    let listener = tokio::net::TcpListener::bind((bind_host, port))
         .await
-        .with_context(|| format!("cannot bind {addr} — port déjà occupé ?"))?;
+        .with_context(|| format!("cannot bind {host}:{port} (is the port already in use?)"))?;
 
     let n_profiles = {
         let snap = app.snap.lock().expect("snapshot lock poisoned");
         snap.config.as_ref().map_or(0, |c| c.profiles.len())
     };
     let suffix = if auth_required {
-        " — token requis sur /api/* et /mcp"
+        " — token required on /api/* and /mcp"
     } else {
         ""
     };
     eprintln!(
-        "serving on http://{host}:{port} ({n_profiles} profil(s), {} preset(s)){}",
+        "serving on http://{} ({n_profiles} profile(s), {} preset(s)){}",
+        listener.local_addr()?,
         presets.len(),
         suffix,
     );
@@ -1000,6 +1221,7 @@ fn build_router(app: AppState) -> Router {
         .route("/api/login", post(api_login))
         .route("/api/logout", post(api_logout))
         .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
+        .layer(middleware::from_fn_with_state(app.clone(), origin_guard))
         .with_state(app)
 }
 
@@ -1035,42 +1257,28 @@ async fn api_presets(State(app): State<AppState>, _auth: BearerAuth) -> Json<Val
 
 /// The `/api/presets/{name}` payload: parsed preset plus raw TOML source,
 /// loaded live so the console edits a file that really exists on disk.
-/// A user-directory copy of `name` shadows the bundled/cwd/exe chain: the
-/// console writes there, so the editor must show the copy that actually
-/// exists. `user_copy` distinguishes the read-only bundled file from a copy
-/// the console can edit or delete.
+/// The file is the one the preset search chain resolves — the very file
+/// `rone ask`, the Test Lab and the MCP tools load — so the editor never shows
+/// a copy that is not the one in use. `user_copy` tells whether that file
+/// lives in the user directory (editable, deletable) or elsewhere (read-only).
 fn preset_payload(name: &str) -> Result<Value> {
-    preset_payload_for(name, existing_user_preset_dir().as_deref())
+    preset_payload_for(name, &preset_dirs(), existing_user_preset_dir().as_deref())
 }
 
-/// The [`preset_payload`] rule, split out for testing with an explicit user
-/// directory.
-fn preset_payload_for(name: &str, user_dir: Option<&StdPath>) -> Result<Value> {
-    let known = list_presets()?;
-    if !known.iter().any(|n| n == name) {
+/// The [`preset_payload`] rule, split out for testing with an explicit search
+/// chain and user directory.
+fn preset_payload_for(name: &str, chain: &[PathBuf], user_dir: Option<&StdPath>) -> Result<Value> {
+    validate_preset_name(name)?;
+    let Some(path) = find_preset(name, chain) else {
         bail!("preset '{name}' not found");
-    }
-    if let Some(dir) = user_dir {
-        let path = dir.join(format!("{name}.toml"));
-        if path.is_file() {
-            let source = std::fs::read_to_string(&path)
-                .with_context(|| format!("failed to read preset file {}", path.display()))?;
-            let preset = parse_preset(&source)
-                .with_context(|| format!("in preset file {}", path.display()))?;
-            return Ok(json!({
-                "name": name,
-                "preset": preset,
-                "source": source,
-                "user_copy": true,
-            }));
-        }
-    }
-    let (preset, source) = load_preset_with_source(name)?;
+    };
+    let (preset, source) = load_preset_file(&path)?;
+    let user_copy = user_dir.is_some_and(|dir| path.parent() == Some(dir));
     Ok(json!({
         "name": name,
         "preset": preset,
         "source": source,
-        "user_copy": false,
+        "user_copy": user_copy,
     }))
 }
 
@@ -1080,7 +1288,7 @@ async fn api_preset(Path(name): Path<String>, _auth: BearerAuth) -> (StatusCode,
     match preset_payload(&name) {
         Ok(payload) => (StatusCode::OK, Json(payload)),
         Err(err) => {
-            let message = err.to_string();
+            let message = format!("{err:#}");
             let status = if message == format!("preset '{name}' not found") {
                 StatusCode::NOT_FOUND
             } else {
@@ -1092,17 +1300,33 @@ async fn api_preset(Path(name): Path<String>, _auth: BearerAuth) -> (StatusCode,
 }
 
 /// `POST /api/presets`: create or replace a preset in the user preset
-/// directory only. Returns 400 for an invalid name or source, 500 for I/O
-/// errors. (token-checked when required)
+/// directory only. Returns 400 for an invalid name or source, 409 when a
+/// preset of that name in the working directory would keep hiding the user
+/// copy, 500 for I/O errors. (token-checked when required)
 async fn api_create_preset(
     State(app): State<AppState>,
     _auth: BearerAuth,
     Json(body): Json<PresetBody>,
 ) -> (StatusCode, Json<Value>) {
     if let Err(err) = build_new_preset(&body.name, &body.source) {
-        return error_response(StatusCode::BAD_REQUEST, &err.to_string());
+        return error_response(StatusCode::BAD_REQUEST, &format!("{err:#}"));
     }
-    match user_preset_dir().and_then(|dir| write_preset_file(&dir, &body.name, &body.source)) {
+    let dir = match user_preset_dir() {
+        Ok(dir) => dir,
+        Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
+    };
+    if let Some(shadow) = shadowing_dir(&preset_dirs(), &dir, &body.name) {
+        return error_response(
+            StatusCode::CONFLICT,
+            &format!(
+                "preset '{}' also exists in {}, which takes precedence over the user presets \
+                 directory: edit that file, or save under another name",
+                body.name,
+                shadow.display()
+            ),
+        );
+    }
+    match write_preset_file(&dir, &body.name, &body.source) {
         Ok(()) => {
             refresh_presets(&app);
             (
@@ -1110,7 +1334,7 @@ async fn api_create_preset(
                 Json(json!({ "name": body.name, "written": true })),
             )
         }
-        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
     }
 }
 
@@ -1122,8 +1346,8 @@ async fn api_delete_preset(
     Path(name): Path<String>,
     _auth: BearerAuth,
 ) -> (StatusCode, Json<Value>) {
-    if let Err(err) = valid_preset_name(&name) {
-        return error_response(StatusCode::BAD_REQUEST, &err.to_string());
+    if let Err(err) = validate_preset_name(&name) {
+        return error_response(StatusCode::BAD_REQUEST, &format!("{err:#}"));
     }
     match user_preset_dir() {
         Ok(dir) => match delete_user_preset(&dir, &preset_dirs(), &name) {
@@ -1141,87 +1365,61 @@ async fn api_delete_preset(
             Ok(DeleteOutcome::NotFound) => {
                 error_response(StatusCode::NOT_FOUND, &format!("preset '{name}' not found"))
             }
-            Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+            Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
         },
-        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
     }
 }
 
 /// `POST /api/profiles`: create or replace a profile in the user config file
-/// (`<config_home>/rone/rone.toml`), whatever config was loaded at startup —
-/// the console manages the user's own configuration, never versioned files.
-/// Returns 400 for an invalid name or values that fail config validation,
-/// 500 for I/O errors. (token-checked when required)
+/// (`<config_home>/rone/rone.toml`) — the console manages the user's own
+/// configuration, never versioned files. Returns 400 for an invalid name or
+/// values that fail config validation, 409 when another config file is in
+/// effect (the write would be invisible), 500 for I/O errors. (token-checked
+/// when required)
 async fn api_upsert_profile(
     State(app): State<AppState>,
     _auth: BearerAuth,
     Json(body): Json<ProfileBody>,
 ) -> (StatusCode, Json<Value>) {
     if let Err(err) = valid_profile_name(&body.name) {
-        return error_response(StatusCode::BAD_REQUEST, &err.to_string());
+        return error_response(StatusCode::BAD_REQUEST, &format!("{err:#}"));
     }
-    let mut config = app
-        .snap
-        .lock()
-        .expect("snapshot lock poisoned")
-        .config
-        .clone()
-        .unwrap_or_default();
-    upsert_profile(&mut config, &body);
-    let path = match user_config_path() {
-        Ok(p) => p,
-        Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
-    };
-    match save_config_file(&path, &config) {
-        Ok(()) => {
-            app.snap.lock().expect("snapshot lock poisoned").config = Some(config);
-            (
-                StatusCode::OK,
-                Json(json!({ "name": body.name, "saved": true })),
-            )
-        }
-        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    let result = edit_user_config(&app, |config| {
+        upsert_profile(config, &body);
+        Ok(())
+    });
+    match result {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({ "name": body.name, "saved": true })),
+        ),
+        Err((status, message)) => error_response(status, &message),
     }
 }
 
 /// `DELETE /api/profiles/{name}`: remove a profile from the user config file;
 /// when it was the default, `default_profile` is cleared. Returns 404 when
-/// the profile is not part of the current snapshot. (token-checked when required)
+/// the profile is not in that file, 409 when another config file is in
+/// effect. (token-checked when required)
 async fn api_delete_profile(
     State(app): State<AppState>,
     Path(name): Path<String>,
     _auth: BearerAuth,
 ) -> (StatusCode, Json<Value>) {
-    let config = match app
-        .snap
-        .lock()
-        .expect("snapshot lock poisoned")
-        .config
-        .clone()
-    {
-        Some(c) if c.profiles.contains_key(&name) => c,
-        _ => {
-            return error_response(
-                StatusCode::NOT_FOUND,
-                &format!("profile '{name}' not found"),
-            );
+    let result = edit_user_config(&app, |config| {
+        if remove_profile(config, &name) {
+            Ok(())
+        } else {
+            Err((StatusCode::NOT_FOUND, format!("profile '{name}' not found")))
         }
-    };
-    let mut config = config;
-    remove_profile(&mut config, &name);
-    let path = match user_config_path() {
-        Ok(p) => p,
-        Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
-    };
-    match save_config_file(&path, &config) {
-        Ok(()) => {
-            app.snap.lock().expect("snapshot lock poisoned").config = Some(config);
-            (
-                StatusCode::OK,
-                Json(json!({ "name": name, "deleted": true })),
-            )
-        }
-        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    });
+    match result {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({ "name": name, "deleted": true })),
+        ),
+        Err((status, message)) => error_response(status, &message),
     }
 }
 
@@ -1277,12 +1475,36 @@ async fn api_logout() -> (StatusCode, HeaderMap, Json<Value>) {
 /// `POST /mcp`: the MCP server over Streamable HTTP.
 ///
 /// One JSON-RPC message (or a batch, kept for 2024-11-05 clients) per request,
-/// answered as `application/json` with the same [`mcp::handle`] the stdio
-/// transport uses. Notifications get `202 Accepted` with no body; a body that
+/// sent as `application/json` (anything else gets `415`) and answered as
+/// `application/json` with the same [`mcp::handle`] the stdio transport uses. Notifications get `202 Accepted` with no body; a body that
 /// is not valid JSON gets `400` with a `-32700` parse error. The server is
 /// stateless — no `Mcp-Session-Id` is issued, which the spec allows — so no
 /// session state is kept between requests.
-async fn mcp_post(State(app): State<AppState>, _auth: BearerAuth, body: String) -> Response {
+async fn mcp_post(
+    State(app): State<AppState>,
+    _auth: BearerAuth,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    // Only `application/json` is accepted: a browser cannot send it
+    // cross-site without a preflight, unlike a form or `text/plain` body.
+    let is_json = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "Content-Type must be application/json" },
+            })),
+        )
+            .into_response();
+    }
+
     // Snapshot the config without holding the lock across the (possibly slow)
     // tool call: profile writes stay non-blocking while a request is in flight.
     let config = {
@@ -1353,6 +1575,10 @@ struct TestBody {
     /// Build and display the request without sending it.
     #[serde(default)]
     dry_run: bool,
+    /// Variables substituted for the preset's `{{name}}` placeholders, like
+    /// `--var NAME=VALUE` on the command line.
+    #[serde(default)]
+    vars: BTreeMap<String, String>,
 }
 
 /// Sends the built request to `{base_url}/systemone`, mirroring the send step
@@ -1379,14 +1605,11 @@ async fn post_systemone(
         .await
         .with_context(|| format!("failed to reach {url}"))?;
     let status = response.status();
-    let body: Value = response
-        .json()
+    let body = response
+        .text()
         .await
-        .with_context(|| format!("invalid JSON from {url}"))?;
-    if !status.is_success() {
-        bail!("server returned {status}: {body}");
-    }
-    Ok(body)
+        .with_context(|| format!("failed to read the response from {url}"))?;
+    parse_endpoint_response(&url, status.is_success(), &status.to_string(), &body)
 }
 
 /// `POST /api/test`: run the same request chain as `rone ask` for one preset —
@@ -1411,7 +1634,7 @@ async fn api_test(
 
     let known = match list_presets() {
         Ok(k) => k,
-        Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
     };
     if !known.iter().any(|name| name == &body.preset) {
         return error_response(
@@ -1422,14 +1645,14 @@ async fn api_test(
 
     let preset = match load_preset_with_source(&body.preset) {
         Ok((preset, _source)) => preset,
-        Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
     };
     if let Err(err) = validate(&preset) {
-        return error_response(StatusCode::BAD_REQUEST, &err.to_string());
+        return error_response(StatusCode::BAD_REQUEST, &format!("{err:#}"));
     }
     let state = match read_state(&Some(body.text), &None) {
         Ok(state) => state,
-        Err(err) => return error_response(StatusCode::BAD_REQUEST, &err.to_string()),
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     };
     let target = match resolve_target(
         config.as_ref(),
@@ -1441,11 +1664,11 @@ async fn api_test(
         None,
     ) {
         Ok(target) => target,
-        Err(err) => return error_response(StatusCode::BAD_REQUEST, &err.to_string()),
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     };
-    let request = match build_request(&target.model, &state, &preset, &BTreeMap::new()) {
+    let request = match build_request(&target.model, &state, &preset, &body.vars) {
         Ok(request) => request,
-        Err(err) => return error_response(StatusCode::BAD_REQUEST, &err.to_string()),
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     };
 
     if body.dry_run {
@@ -1470,7 +1693,7 @@ async fn api_test(
     .await
     {
         Ok(response) => response,
-        Err(err) => return error_response(StatusCode::BAD_GATEWAY, &err.to_string()),
+        Err(err) => return error_response(StatusCode::BAD_GATEWAY, &format!("{err:#}")),
     };
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
@@ -1528,9 +1751,10 @@ mod tests {
 
     use super::{
         AppState, DeleteOutcome, INDEX_HTML, LoginBody, ProfileBody, Snapshot, StatusCode,
-        TestBody, api_login, api_logout, api_presets, api_profiles, api_test, build_new_preset,
-        cookie_token, delete_user_preset, preset_payload, preset_payload_for, remove_profile,
-        save_config_file, token_satisfied, upsert_profile,
+        TestBody, api_login, api_logout, api_presets, api_profiles, api_test, authority_host,
+        build_new_preset, check_profile_write, cookie_token, delete_user_preset,
+        open_access_allowed, preset_payload, preset_payload_for, remove_profile, save_config_file,
+        shadowing_dir, token_satisfied, upsert_profile,
     };
 
     /// An in-memory server state for unit tests (no token, loopback mode).
@@ -1539,6 +1763,7 @@ mod tests {
             snap: Arc::new(Mutex::new(Snapshot { config, presets })),
             auth_required: false,
             token: None,
+            config_path: None,
         }
     }
 
@@ -1548,9 +1773,9 @@ mod tests {
             name: name.to_string(),
             base_url: None,
             model: None,
-            min_confidence: Some(0.8),
+            min_confidence: Some(Some(0.8)),
             api_key: Some("env:FOO".to_string()),
-            timeout: Some(30),
+            timeout: Some(Some(30)),
             default,
         }
     }
@@ -1577,6 +1802,7 @@ mod tests {
             })),
             auth_required: true,
             token: Some(token.to_string()),
+            config_path: None,
         }
     }
 
@@ -1693,58 +1919,149 @@ mod tests {
         assert_eq!(err, "preset 'does-not-exist' not found");
     }
 
-    /// A user-directory copy shadows the bundled/cwd chain: the editor must
-    /// show the file the console writes.
-    #[test]
-    fn preset_payload_prefers_the_user_copy() {
-        let tmp = std::env::temp_dir().join(format!("rone-preset-payload-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        let shadow = "[questions.q]\ntype = \"noul\"\ninstructions = \"Is it urgent?\"";
-        std::fs::write(tmp.join("triage.toml"), shadow).unwrap();
+    const SHADOW_SOURCE: &str = "[questions.q]\ntype = \"noul\"\ninstructions = \"Is it urgent?\"";
 
-        let payload = preset_payload_for("triage", Some(&tmp)).unwrap();
+    /// A working-directory `presets/` and a user preset directory under a
+    /// fresh temp root, in search-chain order (working directory first).
+    fn preset_chain(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("rone-chain-{tag}-{}", std::process::id()));
+        let (cwd, user) = (root.join("cwd/presets"), root.join("user/rone/presets"));
+        for dir in [&cwd, &user] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        (root, cwd, user)
+    }
+
+    /// The editor shows the user copy when it is the file the chain resolves.
+    #[test]
+    fn preset_payload_serves_the_user_copy_when_it_is_the_one_in_use() {
+        let (root, cwd, user) = preset_chain("user");
+        std::fs::write(user.join("triage.toml"), SHADOW_SOURCE).unwrap();
+
+        let payload = preset_payload_for("triage", &[cwd, user.clone()], Some(&user)).unwrap();
         assert_eq!(payload["user_copy"], true);
         assert_eq!(payload["name"], "triage");
-        assert_eq!(payload["source"].as_str().unwrap(), shadow);
+        assert_eq!(payload["source"].as_str().unwrap(), SHADOW_SOURCE);
 
-        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Without a user copy, the chain fallback (bundled/cwd) is used, marked
-    /// with `user_copy = false`.
+    /// A working-directory preset comes first in the chain: it is the file
+    /// `ask` and the Test Lab load, so it is the one the editor must show —
+    /// read-only — even when a user copy of the same name exists.
     #[test]
-    fn preset_payload_falls_back_without_the_user_copy() {
-        let tmp =
-            std::env::temp_dir().join(format!("rone-preset-payload-empty-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
+    fn preset_payload_follows_the_chain_over_a_hidden_user_copy() {
+        let (root, cwd, user) = preset_chain("hidden");
+        let in_use = "[questions.q]\ntype = \"noul\"\ninstructions = \"In use\"";
+        std::fs::write(cwd.join("triage.toml"), in_use).unwrap();
+        std::fs::write(user.join("triage.toml"), SHADOW_SOURCE).unwrap();
+        let chain = [cwd.clone(), user.clone()];
 
-        let payload = preset_payload_for("triage", Some(&tmp)).unwrap();
+        let payload = preset_payload_for("triage", &chain, Some(&user)).unwrap();
         assert_eq!(payload["user_copy"], false);
-        assert!(
-            payload["source"]
-                .as_str()
-                .unwrap()
-                .starts_with("# Example preset")
-        );
+        assert_eq!(payload["source"].as_str().unwrap(), in_use);
+        // Saving a user copy of that name would change nothing: reported.
+        assert_eq!(shadowing_dir(&chain, &user, "triage"), Some(cwd));
+        assert_eq!(shadowing_dir(&chain, &user, "other"), None);
 
-        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A garbage user-directory copy is rejected, not served: the disk may
-    /// hold a half-written file mid-save.
+    /// A garbage preset file is rejected, not served: the disk may hold a
+    /// half-written file mid-save.
     #[test]
-    fn preset_payload_rejects_an_unusable_user_copy() {
-        let tmp =
-            std::env::temp_dir().join(format!("rone-preset-payload-bad-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(tmp.join("triage.toml"), "not \"toml\" at all").unwrap();
+    fn preset_payload_rejects_an_unusable_file() {
+        let (root, cwd, user) = preset_chain("bad");
+        std::fs::write(user.join("triage.toml"), "not \"toml\" at all").unwrap();
 
-        let err = preset_payload_for("triage", Some(&tmp))
+        let err = preset_payload_for("triage", &[cwd, user.clone()], Some(&user))
             .unwrap_err()
             .to_string();
         assert!(err.contains("triage.toml"));
 
-        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preset_payload_rejects_names_that_escape_the_chain() {
+        let (root, cwd, user) = preset_chain("escape");
+        std::fs::write(root.join("cwd/secret.toml"), SHADOW_SOURCE).unwrap();
+        let err = preset_payload_for("../secret", &[cwd, user.clone()], Some(&user))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "invalid preset name '../secret'");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Without a token, only the console's own loopback origin is served:
+    /// no DNS rebinding (foreign Host), no cross-site request (foreign Origin).
+    #[test]
+    fn open_access_is_limited_to_the_loopback_origin() {
+        assert_eq!(authority_host("localhost:8123"), "localhost");
+        assert_eq!(authority_host("127.0.0.1"), "127.0.0.1");
+        assert_eq!(authority_host("[::1]:8123"), "[::1]");
+
+        assert!(open_access_allowed(Some("127.0.0.1:8123"), None));
+        assert!(open_access_allowed(Some("localhost:8123"), None));
+        assert!(open_access_allowed(Some("[::1]:8123"), None));
+        assert!(open_access_allowed(
+            Some("localhost:8123"),
+            Some("http://localhost:8123")
+        ));
+        // Foreign Host (DNS rebinding) or missing Host.
+        assert!(!open_access_allowed(Some("evil.example:8123"), None));
+        // Names that merely look like a loopback address are foreign names.
+        assert!(!open_access_allowed(Some("127.0.0.1.evil.com:8123"), None));
+        assert!(!open_access_allowed(
+            Some("127.evil.com:8123"),
+            Some("http://127.evil.com:8123")
+        ));
+        assert!(!open_access_allowed(Some("localhost.evil.com:8123"), None));
+        assert!(open_access_allowed(Some("127.0.0.2:8123"), None));
+        assert!(super::is_loopback("::1") && super::is_loopback("[::1]"));
+        assert!(!super::is_loopback("0.0.0.0") && !super::is_loopback("127.evil.com"));
+        assert!(!open_access_allowed(None, None));
+        // Foreign or opaque Origin, even on the right Host.
+        assert!(!open_access_allowed(
+            Some("127.0.0.1:8123"),
+            Some("http://evil.example")
+        ));
+        assert!(!open_access_allowed(
+            Some("127.0.0.1:8123"),
+            Some("http://localhost:8123")
+        ));
+        assert!(!open_access_allowed(Some("127.0.0.1:8123"), Some("null")));
+    }
+
+    #[test]
+    fn profile_writes_are_refused_when_another_config_file_is_in_effect() {
+        let dir = temp_dir("write-target");
+        let (user, other) = (dir.join("user.toml"), dir.join("other.toml"));
+        std::fs::write(&user, "").unwrap();
+        std::fs::write(&other, "").unwrap();
+
+        // No config file yet, or the user file itself: the write is visible.
+        check_profile_write(None, &user).unwrap();
+        check_profile_write(Some(&user), &user).unwrap();
+        // Another file wins: writing the user file would be invisible.
+        let err = check_profile_write(Some(&other), &user)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("other.toml") && err.contains("takes precedence"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The console never builds inline handlers out of names: quotes are
+    /// escaped and handlers read the name from a data attribute.
+    #[test]
+    fn console_escapes_quotes_and_keeps_names_out_of_inline_handlers() {
+        assert!(INDEX_HTML.contains("'\"': '&quot;'"));
+        assert!(INDEX_HTML.contains("\"'\": '&#39;'"));
+        assert!(INDEX_HTML.contains("onclick=\"selectPreset(this.dataset.name)\""));
+        assert!(INDEX_HTML.contains("onclick=\"deleteProfile(this.dataset.name)\""));
+        assert!(INDEX_HTML.contains("onclick=\"setDefaultProfile(this.dataset.name)\""));
+        assert!(!INDEX_HTML.contains("(\\'' + esc("));
     }
 
     #[tokio::test]
@@ -1789,6 +2106,32 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.starts_with("failed to parse preset TOML"), "{err}");
+    }
+
+    /// The message a handler sends is the whole cause chain: a rejected
+    /// preset names the TOML problem, a rejected profile the offending value.
+    #[test]
+    fn console_errors_carry_their_cause() {
+        let err = build_new_preset("triage", "[questions.q]\ntype = \"nope\"").unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.starts_with("failed to parse preset TOML: "),
+            "{message}"
+        );
+        assert!(message.contains("nope"), "{message}");
+
+        let mut config = Config::default();
+        let mut invalid = body("prod", false);
+        invalid.min_confidence = Some(Some(1.5));
+        upsert_profile(&mut config, &invalid);
+        let err = super::validate_config(&config).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "profile 'prod': min_confidence 1.5 must be between 0 and 1"
+        );
+        // A valid config passes.
+        upsert_profile(&mut config, &body("prod", true));
+        super::validate_config(&config).unwrap();
     }
 
     #[test]
@@ -1870,6 +2213,55 @@ mod tests {
         assert_eq!(config.profiles.len(), 2);
     }
 
+    /// An absent field keeps the profile's value, an explicit `null` clears
+    /// it; the API key is kept either way.
+    #[test]
+    fn upsert_profile_keeps_absent_fields_and_clears_null_ones() {
+        let mut config = Config::default();
+        upsert_profile(&mut config, &body("prod", false));
+
+        let keep: ProfileBody = serde_json::from_str(r#"{"name":"prod","model":"m2"}"#).unwrap();
+        upsert_profile(&mut config, &keep);
+        let prod = &config.profiles["prod"];
+        assert_eq!(prod.model, "m2");
+        assert_eq!(prod.min_confidence, Some(0.8));
+        assert_eq!(prod.timeout, Some(30));
+
+        let clear: ProfileBody =
+            serde_json::from_str(r#"{"name":"prod","min_confidence":null,"timeout":null}"#)
+                .unwrap();
+        upsert_profile(&mut config, &clear);
+        let prod = &config.profiles["prod"];
+        assert_eq!(prod.min_confidence, None);
+        assert_eq!(prod.timeout, None);
+        assert_eq!(prod.api_key.as_deref(), Some("env:FOO"));
+        assert_eq!(prod.model, "m2");
+    }
+
+    /// The Test Lab substitutes `{{name}}` placeholders like `--var` does.
+    #[tokio::test]
+    async fn api_test_substitutes_variables() {
+        let app = app_state(None, vec!["triage".to_string()]);
+        let mut request = test_body("triage", TEST_STATE, None, true);
+        request.vars = BTreeMap::from([("unused".to_string(), "x".to_string())]);
+        let (status, json) = api_test(
+            axum::extract::State(app),
+            super::BearerAuth,
+            axum::extract::Json(request),
+        )
+        .await;
+        // Extra variables are harmless; the request is built as usual.
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            json["request"]["questions"]["department"]["instructions"],
+            "Who should handle this?"
+        );
+        // The body accepts a `vars` object.
+        let parsed: TestBody =
+            serde_json::from_str(r#"{"preset":"p","text":"t","vars":{"team":"support"}}"#).unwrap();
+        assert_eq!(parsed.vars["team"], "support");
+    }
+
     #[test]
     fn remove_profile_clears_the_default_and_reports_missing_names() {
         let mut config = Config::default();
@@ -1917,6 +2309,7 @@ mod tests {
             text: text.to_string(),
             profile: profile.map(str::to_string),
             dry_run,
+            vars: BTreeMap::new(),
         }
     }
 
@@ -2034,6 +2427,7 @@ mod tests {
             snap: Arc::new(Mutex::new(Snapshot { config, presets })),
             auth_required: token.is_some(),
             token,
+            config_path: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -2401,6 +2795,54 @@ mod tests {
         let (status, body) = mcp_post_json(&base, Some("secret"), request).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.unwrap()["result"]["tools"].is_array());
+    }
+
+    /// A cross-site page can only POST "simple" bodies (`text/plain`, forms)
+    /// without a preflight, and always sends its `Origin`: both are refused
+    /// before any tool runs.
+    #[tokio::test]
+    async fn mcp_refuses_cross_site_requests() {
+        let base = spawn_server(None, vec!["triage".to_string()], None).await;
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let client = reqwest::Client::new();
+
+        let plain = client
+            .post(format!("{base}/mcp"))
+            .header("content-type", "text/plain")
+            .body(request)
+            .send()
+            .await
+            .expect("POST text/plain");
+        assert_eq!(plain.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let foreign_origin = client
+            .post(format!("{base}/mcp"))
+            .header("content-type", "application/json")
+            .header("origin", "http://evil.example")
+            .body(request)
+            .send()
+            .await
+            .expect("POST with a foreign Origin");
+        assert_eq!(foreign_origin.status(), StatusCode::FORBIDDEN);
+
+        let rebound_host = client
+            .get(format!("{base}/api/state"))
+            .header("host", "evil.example")
+            .send()
+            .await
+            .expect("GET with a foreign Host");
+        assert_eq!(rebound_host.status(), StatusCode::FORBIDDEN);
+
+        // The console's own origin still works.
+        let own_origin = client
+            .post(format!("{base}/mcp"))
+            .header("content-type", "application/json; charset=utf-8")
+            .header("origin", &base)
+            .body(request)
+            .send()
+            .await
+            .expect("POST with the console origin");
+        assert_eq!(own_origin.status(), StatusCode::OK);
     }
 
     /// `GET /mcp` answers `405` (no standalone SSE stream); `DELETE /mcp` is

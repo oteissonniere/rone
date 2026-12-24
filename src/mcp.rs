@@ -14,10 +14,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use rone::config::{Config, profile_from_env, render_profiles, resolve_target};
+use rone::config::{Config, profile_from_env, render_profiles, resolve_target, single_profile};
 use rone::{
-    below_threshold, build_request, color::ColorMode, extract_answers, list_presets, load_preset,
-    render_answers, render_batch, validate,
+    below_threshold, build_request, color::ColorMode, extract_answers, list_presets,
+    load_preset_list, parse_endpoint_response, render_answers, render_batch, validate,
 };
 
 /// Protocol versions this server understands, newest first.
@@ -31,6 +31,64 @@ struct ToolOutcome {
     /// `true` when the call failed, or when at least one answer is below the
     /// confidence threshold.
     below: bool,
+    /// Text returned as a second content block, after `text`. Carries the
+    /// below-threshold warnings in JSON mode, so `text` stays valid JSON.
+    notes: Option<String>,
+}
+
+impl ToolOutcome {
+    /// A failed call: the message, flagged as an error.
+    fn error(text: String) -> Self {
+        ToolOutcome {
+            text,
+            below: true,
+            notes: None,
+        }
+    }
+}
+
+/// Attach below-threshold warnings to a rendered result: prepended in text
+/// mode, a separate content block in JSON mode (the JSON must stay parseable).
+fn with_warnings(text: String, warnings: String, as_json: bool) -> ToolOutcome {
+    if warnings.is_empty() {
+        return ToolOutcome {
+            text,
+            below: false,
+            notes: None,
+        };
+    }
+    if as_json {
+        ToolOutcome {
+            text,
+            below: true,
+            notes: Some(warnings),
+        }
+    } else {
+        ToolOutcome {
+            text: format!("{warnings}{text}"),
+            below: true,
+            notes: None,
+        }
+    }
+}
+
+/// The request target of a tool call. A per-call `base_url` never receives
+/// the profile's API key: the key belongs to the profile's own endpoint, and
+/// an agent-supplied URL must not be able to collect it.
+fn tool_target(config: Option<&Config>, common: &CommonArgs) -> Result<rone::config::Target> {
+    let mut target = resolve_target(
+        config,
+        common.profile.as_deref(),
+        common.base_url.as_deref(),
+        common.model.as_deref(),
+        common.min_confidence,
+        None,
+        None,
+    )?;
+    if common.base_url.is_some() {
+        target.api_key = None;
+    }
+    Ok(target)
 }
 
 /// Run the MCP server loop: read one JSON-RPC message per line from stdin,
@@ -145,7 +203,7 @@ fn tools_list() -> Value {
         },
         "base_url": {
             "type": "string",
-            "description": "Base URL of the /v1/systemone-compatible endpoint; overrides the profile's base_url."
+            "description": "Base URL of the /v1/systemone-compatible endpoint; overrides the profile's base_url. The profile's api_key is not sent to an overridden base_url."
         },
         "profile": {
             "type": "string",
@@ -174,7 +232,7 @@ fn tools_list() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "preset": { "type": "string", "description": "Preset name (presets/<name>.toml)." },
+                        "preset": { "type": "string", "description": "Preset name (presets/<name>.toml), or a comma-separated list of names merged into one request." },
                         "state": { "type": "string", "description": "The input text to analyze." },
                         "vars": common["vars"],
                         "min_confidence": common["min_confidence"],
@@ -192,7 +250,7 @@ fn tools_list() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "preset": { "type": "string", "description": "Preset name (presets/<name>.toml)." },
+                        "preset": { "type": "string", "description": "Preset name (presets/<name>.toml), or a comma-separated list of names merged into one request." },
                         "states": {
                             "type": ["array", "string"],
                             "description": "Array of states, or a multi-line string with one state per line."
@@ -223,18 +281,19 @@ async fn call_tool(params: &Value, config: Option<&Config>) -> Value {
         "list_profiles" => run_list_profiles(config),
         "ask" => run_ask(&args, config).await,
         "batch" => run_batch(&args, config).await,
-        other => ToolOutcome {
-            text: format!("unknown tool '{other}'"),
-            below: true,
-        },
+        other => ToolOutcome::error(format!("unknown tool '{other}'")),
     };
     tool_result(outcome)
 }
 
 /// Wrap a tool outcome in the MCP `tools/call` result shape.
 fn tool_result(outcome: ToolOutcome) -> Value {
+    let mut content = vec![json!({ "type": "text", "text": outcome.text })];
+    if let Some(notes) = outcome.notes {
+        content.push(json!({ "type": "text", "text": notes }));
+    }
     json!({
-        "content": [ { "type": "text", "text": outcome.text } ],
+        "content": content,
         "isError": outcome.below
     })
 }
@@ -245,11 +304,9 @@ async fn run_list_presets(_args: &Value) -> ToolOutcome {
         Ok(names) => ToolOutcome {
             text: names.join("\n"),
             below: false,
+            notes: None,
         },
-        Err(e) => ToolOutcome {
-            text: format!("Error: {e:#}"),
-            below: true,
-        },
+        Err(e) => ToolOutcome::error(format!("Error: {e:#}")),
     }
 }
 
@@ -260,12 +317,11 @@ fn run_list_profiles(config: Option<&Config>) -> ToolOutcome {
         Some(cfg) => ToolOutcome {
             text: render_profiles(cfg, ColorMode::off()),
             below: false,
+            notes: None,
         },
-        None => ToolOutcome {
-            text: "no config file found (looked for rone.toml and ~/.config/rone/rone.toml)"
-                .to_string(),
-            below: true,
-        },
+        None => ToolOutcome::error(
+            "no config file found (looked for rone.toml and ~/.config/rone/rone.toml)".to_string(),
+        ),
     }
 }
 
@@ -273,10 +329,7 @@ fn run_list_profiles(config: Option<&Config>) -> ToolOutcome {
 async fn run_ask(args: &Value, config: Option<&Config>) -> ToolOutcome {
     match ask_inner(args, config).await {
         Ok(outcome) => outcome,
-        Err(e) => ToolOutcome {
-            text: format!("Error: {e:#}"),
-            below: true,
-        },
+        Err(e) => ToolOutcome::error(format!("Error: {e:#}")),
     }
 }
 
@@ -288,17 +341,9 @@ async fn ask_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcome>
 
     // Resolve the target before loading the preset so an unknown profile
     // fails fast without any network access.
-    let target = resolve_target(
-        config,
-        common.profile.as_deref(),
-        common.base_url.as_deref(),
-        common.model.as_deref(),
-        common.min_confidence,
-        None,
-        None,
-    )?;
+    let target = tool_target(config, &common)?;
 
-    let preset = load_preset(&preset_name)?;
+    let preset = load_preset_list(&preset_name)?;
     validate(&preset)?;
     let request = build_request(&target.model, &state, &preset, &vars)?;
     let response = send(
@@ -310,37 +355,28 @@ async fn ask_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcome>
     .await?;
     let answers = extract_answers(&response);
 
-    let mut text = render_answers(&answers, &preset, common.as_json, ColorMode::off());
-    let mut below = false;
+    let text = render_answers(&answers, &preset, common.as_json, ColorMode::off());
+    let mut warnings = String::new();
     if let Some(min) = target.min_confidence {
-        let failed = below_threshold(&answers, min);
-        if !failed.is_empty() {
-            below = true;
-            let mut warnings = String::new();
-            for (id, conf) in &failed {
-                match conf {
-                    Some(c) => warnings.push_str(&format!(
-                        "warning: answer '{id}': confidence {c:.2} is below threshold {min:.2}\n"
-                    )),
-                    None => warnings.push_str(&format!(
-                        "warning: answer '{id}': no confidence reported, threshold is {min:.2}\n"
-                    )),
-                }
+        for (id, conf) in &below_threshold(&answers, min) {
+            match conf {
+                Some(c) => warnings.push_str(&format!(
+                    "warning: answer '{id}': confidence {c:.2} is below threshold {min:.2}\n"
+                )),
+                None => warnings.push_str(&format!(
+                    "warning: answer '{id}': no confidence reported, threshold is {min:.2}\n"
+                )),
             }
-            text = format!("{warnings}{text}");
         }
     }
-    Ok(ToolOutcome { text, below })
+    Ok(with_warnings(text, warnings, common.as_json))
 }
 
 /// `batch`: run many states through a preset.
 async fn run_batch(args: &Value, config: Option<&Config>) -> ToolOutcome {
     match batch_inner(args, config).await {
         Ok(outcome) => outcome,
-        Err(e) => ToolOutcome {
-            text: format!("Error: {e:#}"),
-            below: true,
-        },
+        Err(e) => ToolOutcome::error(format!("Error: {e:#}")),
     }
 }
 
@@ -352,35 +388,36 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
 
     // Resolve the target before loading the preset so an unknown profile
     // fails fast without any network access.
-    let target = resolve_target(
-        config,
-        common.profile.as_deref(),
-        common.base_url.as_deref(),
-        common.model.as_deref(),
-        common.min_confidence,
-        None,
-        None,
-    )?;
+    let target = tool_target(config, &common)?;
 
-    let preset = load_preset(&preset_name)?;
+    let preset = load_preset_list(&preset_name)?;
     validate(&preset)?;
 
     let mut results: Vec<(String, BTreeMap<String, Value>)> = Vec::new();
-    let mut any_below = false;
     let mut warnings = String::new();
+    // A request that fails mid-batch stops the run, but the answers already
+    // obtained are still returned, followed by the error.
+    let mut failure: Option<(usize, anyhow::Error)> = None;
     for (i, state) in states.iter().enumerate() {
         let request = build_request(&target.model, state, &preset, &vars)?;
-        let response = send(
+        let response = match send(
             &target.base_url,
             &request,
             target.api_key.as_deref(),
             target.timeout,
         )
-        .await?;
+        .await
+        {
+            Ok(response) => response,
+            Err(err) if results.is_empty() => return Err(err.context("input #1 failed")),
+            Err(err) => {
+                failure = Some((i + 1, err));
+                break;
+            }
+        };
         let answers = extract_answers(&response);
         if let Some(min) = target.min_confidence {
             for (id, conf) in &below_threshold(&answers, min) {
-                any_below = true;
                 match conf {
                     Some(c) => warnings.push_str(&format!(
                         "warning: input #{}: answer '{id}': confidence {c:.2} is below threshold {min:.2}\n",
@@ -421,12 +458,23 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let mut text = text;
-    let below = any_below;
-    if below {
-        text = format!("{warnings}{text}");
+    let mut outcome = with_warnings(text, warnings, common.as_json);
+    if let Some((index, err)) = failure {
+        let message = format!(
+            "Error: input #{index} failed: {err:#} (the {} result(s) above were obtained before \
+             it; the remaining {} input(s) were not sent)\n",
+            results.len(),
+            states.len() - index,
+        );
+        outcome.below = true;
+        if common.as_json {
+            // Keep the first block valid JSON: the error joins the notes.
+            outcome.notes = Some(outcome.notes.unwrap_or_default() + &message);
+        } else {
+            outcome.text = format!("{}\n{message}", outcome.text.trim_end());
+        }
     }
-    Ok(ToolOutcome { text, below })
+    Ok(outcome)
 }
 
 /// Required string argument: trimmed, non-empty.
@@ -523,7 +571,7 @@ fn common_args(args: &Value) -> Result<CommonArgs> {
         }
         None => None,
     };
-    let profile = arg_opt_str(args, "profile").or_else(profile_from_env);
+    let profile = single_profile(arg_opt_str(args, "profile").or_else(profile_from_env))?;
     Ok(CommonArgs {
         model,
         base_url,
@@ -555,14 +603,11 @@ async fn send(
         .await
         .with_context(|| format!("failed to reach {url}"))?;
     let status = resp.status();
-    let body: Value = resp
-        .json()
+    let body = resp
+        .text()
         .await
-        .with_context(|| format!("invalid JSON response from {url}"))?;
-    if !status.is_success() {
-        bail!("server returned {status}: {body}");
-    }
-    Ok(body)
+        .with_context(|| format!("failed to read the response from {url}"))?;
+    parse_endpoint_response(&url, status.is_success(), &status.to_string(), &body)
 }
 
 #[cfg(test)]
@@ -617,6 +662,58 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("no config file found")
+        );
+    }
+
+    #[test]
+    fn json_mode_keeps_warnings_out_of_the_json_text() {
+        let warning = "warning: answer 'a': confidence 0.50 is below threshold 0.90\n";
+        let result = tool_result(with_warnings("{\"a\": 1}".into(), warning.into(), true));
+        assert_eq!(result["isError"], true);
+        let content = result["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        // The first block still parses as JSON; the warnings follow it.
+        let parsed: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["a"], 1);
+        assert_eq!(content[1]["text"], warning);
+
+        // Text mode keeps the warnings in front of the table, in one block.
+        let result = tool_result(with_warnings("table".into(), warning.into(), false));
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+        assert_eq!(result["content"][0]["text"], format!("{warning}table"));
+
+        // Nothing below the threshold: no error flag, one block.
+        let result = tool_result(with_warnings("table".into(), String::new(), true));
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_overridden_base_url_never_gets_the_profile_api_key() {
+        let config = Config::parse(
+            "default_profile = \"a\"\n[profiles.a]\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key = \"k1\"",
+        )
+        .unwrap();
+        let args = |v: Value| common_args(&v).unwrap();
+        let own = tool_target(Some(&config), &args(json!({ "profile": "a" }))).unwrap();
+        assert_eq!(own.api_key.as_deref(), Some("k1"));
+        let elsewhere = tool_target(
+            Some(&config),
+            &args(json!({ "profile": "a", "base_url": "http://evil.example/v1" })),
+        )
+        .unwrap();
+        assert_eq!(elsewhere.base_url, "http://evil.example/v1");
+        assert_eq!(elsewhere.api_key, None);
+    }
+
+    #[tokio::test]
+    async fn ask_rejects_a_preset_name_that_escapes_the_preset_directories() {
+        let msg = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ask","arguments":{"preset":"../Cargo","state":"x"}}}"#;
+        let resp = handle(msg, None).await.unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert_eq!(
+            resp["result"]["content"][0]["text"],
+            "Error: invalid preset name '../Cargo'"
         );
     }
 

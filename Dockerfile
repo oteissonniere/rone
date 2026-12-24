@@ -28,11 +28,18 @@ RUN useradd --uid 1000 --create-home --home-dir /home/rone rone
 ENV HOME=/home/rone
 WORKDIR /app
 COPY --from=builder /build/target/release/rone /usr/local/bin/rone
-# Ship the bundled presets; preset resolution checks the working directory first.
-COPY --from=builder /build/presets /app/presets
+# Ship the bundled presets next to the binary: the last, read-only step of the
+# preset search chain, so presets saved from the console (user config
+# directory) take precedence over them. /app holds no presets/ on purpose.
+COPY --from=builder /build/presets /usr/local/bin/presets
 USER rone
+# Bind address and port come from the environment (not from flags, which
+# would win over it), so `-e RONE_SERVE_PORT=9000` moves the server and the
+# health check together.
+ENV RONE_SERVE_HOST=0.0.0.0 \
+    RONE_SERVE_PORT=8123
 EXPOSE 8123
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8123/ || exit 1
+    CMD curl -fsS "http://127.0.0.1:${RONE_SERVE_PORT:-8123}/" || exit 1
 ENTRYPOINT ["rone"]
-CMD ["serve", "--host", "0.0.0.0", "--port", "8123"]
+CMD ["serve"]

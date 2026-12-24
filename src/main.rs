@@ -9,14 +9,14 @@ use serde_json::Value;
 
 use rone::color::ColorMode;
 use rone::config::{
-    load_config, parse_profiles, profile_from_env, render_profiles, resolve_target,
+    load_config, parse_profiles, profile_from_env, render_profiles, resolve_target, single_profile,
 };
 use rone::{
     EvalResult, InstallKind, ModelList, below_threshold, build_request, exe_install_kind,
-    extract_answers, format_duration, is_latest_release_tag, list_presets, load_eval_cases,
-    load_preset, load_presets, parse_eval_cases, parse_vars, preset_dirs, read_state, read_states,
-    render_answers, render_batch, render_comparison, render_eval_report, render_latency,
-    render_models, render_presets, validate,
+    extract_answers, format_duration, is_up_to_date, list_presets, load_eval_cases,
+    load_preset_list, parse_endpoint_response, parse_eval_cases, parse_vars, preset_dirs,
+    read_state, read_states, render_answers, render_batch, render_comparison, render_eval_report,
+    render_latency, render_models, render_presets, validate,
 };
 
 mod mcp;
@@ -95,8 +95,9 @@ enum Command {
     },
     /// Ask a System One model over many inputs (one state per line).
     Batch {
-        /// Preset name, loaded from presets/<name>.toml
-        #[arg(long)]
+        /// Preset name, loaded from presets/<name>.toml (comma-separated list to merge
+        /// several presets into one request, e.g. `a,b`)
+        #[arg(long, value_name = "NAME[,NAME]")]
         preset: String,
 
         /// Read one state per line from a file (or stdin)
@@ -138,8 +139,9 @@ enum Command {
     /// Evaluate a preset over a dataset of expected answers (a JSON array of
     /// {"input", "expected"} objects).
     Eval {
-        /// Preset name, loaded from presets/<name>.toml
-        #[arg(long)]
+        /// Preset name, loaded from presets/<name>.toml (comma-separated list to merge
+        /// several presets into one request, e.g. `a,b`)
+        #[arg(long, value_name = "NAME[,NAME]")]
         preset: String,
 
         /// Path to the eval dataset (a JSON array of {"input", "expected"} objects, or stdin)
@@ -272,14 +274,11 @@ async fn send(
         .await
         .with_context(|| format!("failed to reach {url}"))?;
     let status = resp.status();
-    let body: Value = resp
-        .json()
+    let body = resp
+        .text()
         .await
-        .with_context(|| format!("invalid JSON response from {url}"))?;
-    if !status.is_success() {
-        bail!("server returned {status}: {body}");
-    }
-    Ok(body)
+        .with_context(|| format!("failed to read the response from {url}"))?;
+    parse_endpoint_response(&url, status.is_success(), &status.to_string(), &body)
 }
 
 /// GET a JSON document, adding a Bearer header when an API key is set.
@@ -307,14 +306,26 @@ async fn get_json<T: serde::de::DeserializeOwned>(
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config_path = cli.config;
-    let config = load_config(config_path.as_deref())?;
+    // Commands that never read profiles must keep working with a broken
+    // config file (`upgrade`, `list-presets`); `serve` loads its own copy.
+    let needs_config = !matches!(
+        cli.command,
+        Command::Upgrade | Command::ListPresets | Command::Serve { .. }
+    );
+    let config = if needs_config {
+        load_config(config_path.as_deref())?
+    } else {
+        None
+    };
     // Colors are on by default on a terminal; off when stdout is piped, when
     // NO_COLOR is set, or when --no-color is given.
     let colors = ColorMode::new(
         !cli.no_color && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
     );
     match cli.command {
-        Command::Serve { host, port, token } => serve::serve(host, port, token).await?,
+        Command::Serve { host, port, token } => {
+            serve::serve(config_path, host, port, token).await?
+        }
 
         Command::Ask {
             preset,
@@ -348,13 +359,7 @@ async fn main() -> Result<()> {
             };
             // `--preset a,b` merges the question sets of several presets into
             // one request; identical shared questions are deduplicated.
-            let preset_names: Vec<String> = preset
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect();
-            let preset = load_presets(&preset_names)?;
+            let preset = load_preset_list(&preset)?;
             validate(&preset)?;
             let state = read_state(&text, &file)?;
             let vars = parse_vars(&vars)?;
@@ -451,7 +456,7 @@ async fn main() -> Result<()> {
         } => {
             // The RONE_PROFILE environment variable is a fallback for
             // --profile: an explicit flag always wins.
-            let profile = profile.or_else(profile_from_env);
+            let profile = single_profile(profile.or_else(profile_from_env))?;
             let target = resolve_target(
                 config.as_ref(),
                 profile.as_deref(),
@@ -461,23 +466,33 @@ async fn main() -> Result<()> {
                 api_key.as_deref(),
                 timeout,
             )?;
-            let preset = load_preset(&preset)?;
+            let preset = load_preset_list(&preset)?;
             validate(&preset)?;
             let states = read_states(&file)?;
             let vars = parse_vars(&vars)?;
             let mut results: Vec<(String, BTreeMap<String, Value>, Duration)> = Vec::new();
             let mut any_below = false;
             let total_started = Instant::now();
+            // A request that fails mid-batch stops the run, but the answers
+            // already obtained are still printed before the error.
+            let mut failure: Option<(usize, anyhow::Error)> = None;
             for (i, state) in states.iter().enumerate() {
                 let request = build_request(&target.model, state, &preset, &vars)?;
                 let started = Instant::now();
-                let response = send(
+                let response = match send(
                     &target.base_url,
                     &request,
                     target.api_key.as_deref(),
                     target.timeout,
                 )
-                .await?;
+                .await
+                {
+                    Ok(response) => response,
+                    Err(err) => {
+                        failure = Some((i + 1, err));
+                        break;
+                    }
+                };
                 let elapsed = started.elapsed();
                 let answers = extract_answers(&response);
                 if let Some(min) = target.min_confidence {
@@ -496,6 +511,18 @@ async fn main() -> Result<()> {
                     }
                 }
                 results.push((state.clone(), answers, elapsed));
+            }
+            if let Some((index, err)) = failure {
+                if results.is_empty() {
+                    return Err(err.context(format!("input #{index} failed")));
+                }
+                println!("{}", render_batch(&results, &preset, json, colors));
+                return Err(err.context(format!(
+                    "input #{index} failed: the {} result(s) above were obtained before it, \
+                     the remaining {} input(s) were not sent",
+                    results.len(),
+                    states.len() - index,
+                )));
             }
             println!("{}", render_batch(&results, &preset, json, colors));
             // The total covers the whole batch, measured around the loop.
@@ -521,7 +548,7 @@ async fn main() -> Result<()> {
         } => {
             // The RONE_PROFILE environment variable is a fallback for
             // --profile: an explicit flag always wins.
-            let profile = profile.or_else(profile_from_env);
+            let profile = single_profile(profile.or_else(profile_from_env))?;
             let target = resolve_target(
                 config.as_ref(),
                 profile.as_deref(),
@@ -531,7 +558,7 @@ async fn main() -> Result<()> {
                 api_key.as_deref(),
                 timeout,
             )?;
-            let preset = load_preset(&preset)?;
+            let preset = load_preset_list(&preset)?;
             validate(&preset)?;
             let cases = match &file {
                 Some(f) => load_eval_cases(f)?,
@@ -589,7 +616,7 @@ async fn main() -> Result<()> {
         },
         Command::Mcp => mcp::run(config.as_ref()).await?,
         Command::Models { profile, base_url } => {
-            let profile = profile.or_else(profile_from_env);
+            let profile = single_profile(profile.or_else(profile_from_env))?;
             let target = resolve_target(
                 config.as_ref(),
                 profile.as_deref(),
@@ -612,8 +639,10 @@ async fn main() -> Result<()> {
             Some(InstallKind::Script) => {
                 let current = env!("CARGO_PKG_VERSION");
                 match latest_github_release().await {
-                    Some(latest_tag) if is_latest_release_tag(current, &latest_tag) => {
-                        println!("rone {current} is already the latest release; nothing to do.");
+                    Some(latest_tag) if is_up_to_date(current, &latest_tag) => {
+                        println!(
+                            "rone {current} is up to date (latest release: {latest_tag}); nothing to do."
+                        );
                         return Ok(());
                     }
                     Some(latest_tag) => {
