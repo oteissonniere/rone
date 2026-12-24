@@ -216,6 +216,7 @@ const INDEX_HTML: &str = r###"<!doctype html>
   .badge.bundled { background:#efece6; color:#6d6a63; border:1px solid #ddd6c9; }
   button:disabled { opacity:.45; cursor:not-allowed; transform:none; }
   .muted { color:var(--muted); font-size:12px; }
+  .q-note { margin-top:3px; }
   section > .muted { margin:12px 0 0; }
   .warn { color:var(--danger); margin-top:12px; }
   pre { max-width:100%; padding:16px; overflow:auto; border:1px solid var(--line); border-radius:10px; background:#f3f4ef; color:#273b32; font:12px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace; }
@@ -650,7 +651,11 @@ function renderTestResult(r) {
     else if (a.noul != null) value = esc((a.noul >= 0.5 ? t('word_yes') : t('word_no')) + ': ' + pct(Math.max(a.noul, 1 - a.noul)));
     else if (a.prob != null) value = esc(pct(a.prob));
     else value = dash(a.choice);
-    rows += '<tr><td>' + esc(id) + '</td><td>' + value + '</td><td>' + (conf != null ? pct(conf) : '—') + '</td><td class="muted">' + probs + '</td></tr>';
+    // Question instructions live under the id, so the table explains what
+    // each question actually asks (issue #26).
+    const instr = r.instructions && r.instructions[id];
+    const note = instr ? '<div class="muted q-note">' + esc(instr) + '</div>' : '';
+    rows += '<tr><td>' + esc(id) + note + '</td><td>' + value + '</td><td>' + (conf != null ? pct(conf) : '—') + '</td><td class="muted">' + probs + '</td></tr>';
   }
   let html = '<p class="muted">' + esc(r.preset) + ' — ' + t('word_model') + ' ' + esc(r.model) + ' — ' + r.elapsed_ms.toFixed(0) + ' ' + t('unit_ms') + '</p>';
   html += '<table><tr><th>' + t('th_question') + '</th><th>' + t('th_answer') + '</th><th>' + t('th_confidence') + '</th><th>' + t('th_probabilities') + '</th></tr>' + rows + '</table>';
@@ -1387,8 +1392,11 @@ async fn post_systemone(
 /// `POST /api/test`: run the same request chain as `rone ask` for one preset —
 /// load it, resolve the profile, build the request, then either return it
 /// untouched (`dry_run`) or send it to `/v1/systemone`, extract the answers and
-/// report the measured latency with low-confidence warnings. 400 on invalid
-/// input, 404 on an unknown preset, 502 when the endpoint is unreachable.
+/// report the measured latency with low-confidence warnings. The response also
+/// carries `instructions` (question id → instruction text) and `levels`
+/// (score question id → level labels) so the console can explain what each
+/// row asks and how score values map to labels. 400 on invalid input, 404 on
+/// an unknown preset, 502 when the endpoint is unreachable.
 async fn api_test(
     State(app): State<AppState>,
     _auth: BearerAuth,
@@ -1485,6 +1493,13 @@ async fn api_test(
         .into_iter()
         .map(|(id, lvls)| (id, lvls.iter().map(|l| level_label(l)).collect()))
         .collect();
+    // Question instructions, so the console's QUESTION column can show what
+    // each question asks instead of a bare id (issue #26).
+    let instructions: BTreeMap<&str, &str> = preset
+        .questions
+        .iter()
+        .map(|(id, q)| (id.as_str(), q.instructions.as_str()))
+        .collect();
 
     (
         StatusCode::OK,
@@ -1494,6 +1509,7 @@ async fn api_test(
             "dry_run": false,
             "answers": answers,
             "levels": levels,
+            "instructions": instructions,
             "elapsed_ms": elapsed_ms,
             "warnings": warnings,
         })),
@@ -2088,6 +2104,12 @@ mod tests {
         assert_eq!(answers["department"]["choice"], "sales");
         assert_eq!(answers["department"]["confidence"].as_f64(), Some(0.977));
         assert_eq!(answers["needs_human"]["noul"].as_f64(), Some(0.761));
+        // The response carries the question instructions for the console's
+        // QUESTION column (issue #26).
+        assert_eq!(
+            json["instructions"]["needs_human"],
+            serde_json::json!("A human must handle this.")
+        );
         // Only `needs_human` sits under the 0.9 threshold, in preset order.
         assert_eq!(
             json["warnings"],
@@ -2237,6 +2259,14 @@ mod tests {
     fn score_column_labels_non_integer_keys() {
         assert!(INDEX_HTML.contains("Math.round(idx)"));
         assert!(INDEX_HTML.contains("idx.toFixed(2)"));
+    }
+
+    /// Issue #26: the QUESTION column shows the preset's instructions under
+    /// the id instead of a bare id.
+    #[test]
+    fn question_column_shows_instructions() {
+        assert!(INDEX_HTML.contains("r.instructions"));
+        assert!(INDEX_HTML.contains("q-note"));
     }
 
     // -------------------------------------------------------------------
