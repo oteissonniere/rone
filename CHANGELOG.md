@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.1] - 2026-12-24
+
+Patch release: a console error introduced in 0.7.0 could quote a line of the user config file, possibly an API key. It now reports the line number only.
+
+### Security
+
+- When the user config file has a TOML syntax error, a profile write from the console reports it by line number only (`the user config file … is not valid TOML (line 2)`). In 0.7.0 the response carried the parser's full message, which quotes the offending source line — an `api_key` line included. Validation errors keep their reason, and the TOML detail is still shown for a preset submitted by the caller.
+
 ## [0.7.0] - 2026-12-24
 
 Full code review and audit: the whole code base — CLI, MCP server, web console, Docker image and documentation — was read end to end, and every finding was reproduced against a local mock before being fixed. This release closes the security holes found in the console and the MCP endpoint, fixes the functional bugs, makes error messages say what actually went wrong, and removes the inconsistencies between commands.
