@@ -496,7 +496,7 @@ function renderProfiles(s) {
     html += '<tr><td>' + esc(p.name + mark) + '</td><td>' + esc(p.base_url) + '</td><td>' + esc(p.model)
       + '</td><td>' + dash(p.min_confidence) + '</td><td>' + dash(p.timeout) + '</td>'
       + '<td><button onclick="setDefaultProfile(\'' + esc(p.name) + '\')">' + t('btn_default') + '</button> '
-      + '<button onclick="deleteProfile(\'' + esc(p.name) + '\'')" aria-label="' + esc(t('btn_delete_profile')) + '" title="' + esc(t('btn_delete_profile')) + '">✕</button></td></tr>';
+      + '<button onclick="deleteProfile(\'' + esc(p.name) + '\')" aria-label="' + esc(t('btn_delete_profile')) + '" title="' + esc(t('btn_delete_profile')) + '">✕</button></td></tr>';
   }
   html += '</table>';
   if (s.default_profile) html += '<p class="muted">' + t('default_note') + esc(s.default_profile) + ')</p>';
