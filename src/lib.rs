@@ -450,14 +450,17 @@ pub fn extract_answers(response: &Value) -> BTreeMap<String, Value> {
         .unwrap_or_default()
 }
 
-/// The confidence an answer carries: its `confidence` field for `choice`
-/// questions, falling back to `noul` and `prob`.
+/// The confidence an answer carries: its `confidence` field, the verdict
+/// confidence for `noul` (`max(p, 1 − p)` — a confident "no" carries as much
+/// weight as a confident "yes"), or `prob`.
 pub fn answer_confidence(answer: &Value) -> Option<f64> {
-    answer
-        .get("confidence")
-        .or_else(|| answer.get("noul"))
-        .or_else(|| answer.get("prob"))
-        .and_then(Value::as_f64)
+    if let Some(c) = answer.get("confidence").and_then(Value::as_f64) {
+        return Some(c);
+    }
+    if let Some(p) = answer.get("noul").and_then(Value::as_f64) {
+        return Some(p.max(1.0 - p));
+    }
+    answer.get("prob").and_then(Value::as_f64)
 }
 
 /// The answers whose confidence is below `min`, or missing (in preset order).
@@ -568,9 +571,9 @@ fn prob_key_label(levels: Option<&Vec<String>>, key: &str) -> String {
 /// the raw indices.
 ///
 /// Each answer that carries a confidence — the `confidence` field for
-/// `choice`, the `noul`/`prob` value otherwise — is followed by a
-/// `confidence:` line, matching the web console's confidence column. Score
-/// answers carry no confidence and get no line.
+/// `choice`, the verdict confidence for `noul`, `prob` otherwise — is
+/// followed by a `confidence:` line, matching the web console's confidence
+/// column. Score answers carry no confidence and get no line.
 pub fn render_answers(
     answers: &BTreeMap<String, Value>,
     preset: &Preset,
@@ -625,8 +628,17 @@ fn render_answers_with(
                 }
             }
         } else if let Some(prob) = answer.get("noul").and_then(Value::as_f64) {
-            let value = format!("{:>8.2}%", prob * 100.0);
-            out.push_str(&format!("  yes: {}\n", colors.magnitude(&value, prob)));
+            // Show the verdict and its confidence, not the raw yes
+            // probability: a "no" at 3% is a 97% confident answer, not a 3%
+            // one (issue #24). The colour hint still follows the yes
+            // probability, so a low p stays green.
+            let verdict = if prob >= 0.5 { "yes" } else { "no" };
+            let value = format!("{:>8.2}%", prob.max(1.0 - prob) * 100.0);
+            out.push_str(&format!(
+                "  {}: {}\n",
+                verdict,
+                colors.magnitude(&value, prob)
+            ));
         } else if let Some(score) = answer.get("score").and_then(Value::as_u64) {
             // Show the preset's level label when the question has levels; fall
             // back to the raw index. The colour hint still normalizes against
@@ -643,8 +655,9 @@ fn render_answers_with(
             out.push_str(&format!("  {answer}\n"));
         }
         // Confidence indicator: every answer that carries one — the
-        // `confidence` field for `choice`, `noul`/`prob` otherwise — gets a
-        // `confidence:` line, matching the web console's confidence column.
+        // `confidence` field for `choice`, the verdict confidence for
+        // `noul`, `prob` otherwise — gets a `confidence:` line, matching the
+        // web console's confidence column.
         // Score answers carry no confidence, so they get no line. Plain text,
         // so the rendering stays colour-safe.
         if let Some(conf) = answer_confidence(answer) {
@@ -1277,12 +1290,14 @@ instructions = "A human must handle this."
     }
 
     #[test]
-    fn render_answers_shows_noul_probability() {
+    fn render_answers_shows_noul_verdict_and_confidence() {
+        // noul 0.344 → a "no" verdict with 65.60% confidence, not the raw
+        // 34.40% yes probability (issue #24).
         let response = json!({"answers": {"needs_human": {"type": "noul", "noul": 0.344}}});
         let answers = extract_answers(&response);
         let out = render_answers(&answers, &bare_preset(), false, ColorMode::off());
-        assert!(out.contains("yes:"));
-        assert!(out.contains("34.40%"));
+        assert!(out.contains("no:"));
+        assert!(out.contains("65.60%"));
     }
 
     #[test]
@@ -1307,7 +1322,8 @@ instructions = "A human must handle this."
         let response = json!({"answers": {"needs_human": {"type": "noul", "noul": 0.344}}});
         let answers = extract_answers(&response);
         let out = render_answers(&answers, &bare_preset(), false, ColorMode::off());
-        assert!(out.contains("confidence: 34.40%"));
+        // Verdict confidence max(0.344, 1 - 0.344) = 0.656 (issue #24).
+        assert!(out.contains("confidence: 65.60%"));
     }
 
     #[test]
@@ -1390,8 +1406,9 @@ instructions = "A human must handle this."
         assert!(out.contains("[1mdepartment"));
         // The chosen option is green.
         assert!(out.contains("[32m*billing"));
-        // A low noul (< 0.5) is green.
-        assert!(out.contains("[32m   34.40%"));
+        // A low noul (< 0.5) is green; the painted value is the verdict
+        // confidence (65.60%), not the raw yes probability (issue #24).
+        assert!(out.contains("[32m   65.60%"));
         // A score of 4 out of 5 (0.8) is red.
         assert!(out.contains("[31m4"));
     }
@@ -1421,8 +1438,14 @@ instructions = "A human must handle this."
 
     #[test]
     fn answer_confidence_falls_back_to_noul() {
+        // A confident "no" (p = 0.34) carries 0.66 verdict confidence
+        // (issue #24); approximate compare to avoid float-equality traps.
         let answer = json!({"noul": 0.34});
-        assert_eq!(answer_confidence(&answer), Some(0.34));
+        let conf = answer_confidence(&answer);
+        assert!((conf.unwrap() - 0.66).abs() < 1e-9);
+        // p >= 0.5 keeps its own value.
+        let answer = json!({"noul": 0.76});
+        assert_eq!(answer_confidence(&answer), Some(0.76));
     }
 
     #[test]

@@ -371,6 +371,7 @@ const I18N = {
     th_probabilities: 'probabilities',
     word_score: 'score',
     word_yes: 'yes',
+    word_no: 'no',
     unit_ms: 'ms',
     chip_user: 'user',
     err_http: 'HTTP',
@@ -419,6 +420,7 @@ const I18N = {
     th_probabilities: 'probabilités',
     word_score: 'score',
     word_yes: 'oui',
+    word_no: 'non',
     unit_ms: 'ms',
     chip_user: 'user',
     err_http: 'HTTP',
@@ -624,7 +626,9 @@ function renderTestResult(r) {
   let rows = '';
   for (const id of Object.keys(r.answers)) {
     const a = r.answers[id];
-    const conf = a.confidence != null ? a.confidence : (a.noul != null ? a.noul : a.prob);
+    // noul carries verdict confidence: max(p, 1 - p), so a confident "no"
+    // reads as confident, not as a small probability (issue #24).
+    const conf = a.confidence != null ? a.confidence : (a.noul != null ? Math.max(a.noul, 1 - a.noul) : a.prob);
     const pct = v => (Number(v) * 100).toFixed(1) + ' %';
     const lvl = (key) => {
       const lv = r.levels && r.levels[id];
@@ -634,10 +638,11 @@ function renderTestResult(r) {
     };
     const probs = a.probabilities ? Object.entries(a.probabilities).map(([k, v]) => esc(lvl(k)) + ' ' + pct(v)).join(', ') : '';
     // The answer column mirrors the CLI: score shows its level label, choice
-    // its picked option, noul the yes probability, prob its percentage.
+    // its picked option, noul its yes/no verdict with verdict confidence,
+    // prob its percentage.
     let value;
     if (a.score != null) value = esc(t('word_score') + ': ' + lvl(a.score));
-    else if (a.noul != null) value = esc(t('word_yes') + ': ' + pct(a.noul));
+    else if (a.noul != null) value = esc((a.noul >= 0.5 ? t('word_yes') : t('word_no')) + ': ' + pct(Math.max(a.noul, 1 - a.noul)));
     else if (a.prob != null) value = esc(pct(a.prob));
     else value = dash(a.choice);
     rows += '<tr><td>' + esc(id) + '</td><td>' + value + '</td><td>' + (conf != null ? pct(conf) : '—') + '</td><td class="muted">' + probs + '</td></tr>';
@@ -2194,18 +2199,31 @@ mod tests {
     }
 
     /// Issue #18: the answer column renders `noul` and `prob` answers instead
-    /// of falling through to a dash, mirroring the CLI. The yes label goes
-    /// through the i18n catalogs (EN `yes` / FR `oui`).
+    /// of falling through to a dash, mirroring the CLI. The yes/no labels go
+    /// through the i18n catalogs (EN `yes`/`no`, FR `oui`/`non`).
     #[test]
     fn answer_column_renders_noul_and_prob() {
         // The renderer branches on noul and prob, not just score/choice.
         assert!(INDEX_HTML.contains("a.noul != null"));
         assert!(INDEX_HTML.contains("a.prob != null"));
-        // noul renders with the translated yes label, prob with its percent.
+        // noul renders with the translated verdict label, prob with its percent.
         assert!(INDEX_HTML.contains("t('word_yes')"));
-        // Both catalogs define the yes label.
+        // Both catalogs define the yes and no labels.
         assert!(INDEX_HTML.contains("word_yes: 'yes'"));
         assert!(INDEX_HTML.contains("word_yes: 'oui'"));
+        assert!(INDEX_HTML.contains("word_no: 'no'"));
+        assert!(INDEX_HTML.contains("word_no: 'non'"));
+    }
+
+    /// Issue #24: noul answers render the yes/no verdict with the verdict
+    /// confidence (max(p, 1 - p)), not the raw yes probability — a confident
+    /// "no" reads as confident in the console.
+    #[test]
+    fn noul_column_renders_verdict_and_confidence() {
+        // The verdict branches on p >= 0.5.
+        assert!(INDEX_HTML.contains("a.noul >= 0.5"));
+        // The displayed value and confidence column both use max(p, 1 - p).
+        assert!(INDEX_HTML.contains("Math.max(a.noul, 1 - a.noul)"));
     }
 
     // -------------------------------------------------------------------
