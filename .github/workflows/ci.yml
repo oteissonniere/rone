@@ -30,6 +30,28 @@ jobs:
       - name: Test
         run: cargo test
 
+  console-js:
+    name: embedded console script syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The web console is one big embedded <script> inside src/serve.rs; a
+      # single stray quote kills the whole script and bricks the UI (issue #23).
+      # Rust cannot run it, so lint it with node --check instead.
+      - name: Extract console script
+        run: |
+          python3 - <<'PY'
+          import re
+          src = open("src/serve.rs", encoding="utf-8").read()
+          m = re.search(r"<script>([\s\S]*?)</script>", src)
+          assert m, "no <script> block found in src/serve.rs"
+          open("console-check.js", "w", encoding="utf-8").write(m.group(1))
+          PY
+
+      - name: node --check
+        run: node --check console-check.js
+
   docker:
     name: docker smoke (image + serve + MCP)
     runs-on: ubuntu-latest
