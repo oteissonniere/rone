@@ -633,7 +633,12 @@ function renderTestResult(r) {
     const lvl = (key) => {
       const lv = r.levels && r.levels[id];
       const idx = Number(key);
-      if (lv && Number.isInteger(idx) && idx >= 0 && idx < lv.length) return lv[idx];
+      if (lv && idx >= 0 && idx < lv.length) {
+        if (Number.isInteger(idx)) return lv[idx];
+        // Non-integer keys (raw model floats) show the rounded level plus the
+        // raw value instead of the bare number (issue #25).
+        return lv[Math.min(lv.length - 1, Math.round(idx))] + ' (' + idx.toFixed(2) + ')';
+      }
       return String(key);
     };
     const probs = a.probabilities ? Object.entries(a.probabilities).map(([k, v]) => esc(lvl(k)) + ' ' + pct(v)).join(', ') : '';
@@ -2224,6 +2229,14 @@ mod tests {
         assert!(INDEX_HTML.contains("a.noul >= 0.5"));
         // The displayed value and confidence column both use max(p, 1 - p).
         assert!(INDEX_HTML.contains("Math.max(a.noul, 1 - a.noul)"));
+    }
+
+    /// Issue #25: non-integer score keys render the rounded level label plus
+    /// the raw value instead of the bare float.
+    #[test]
+    fn score_column_labels_non_integer_keys() {
+        assert!(INDEX_HTML.contains("Math.round(idx)"));
+        assert!(INDEX_HTML.contains("idx.toFixed(2)"));
     }
 
     // -------------------------------------------------------------------
