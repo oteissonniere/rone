@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.6.9] - 2026-12-24
+
+Patch release: noul answers now state their verdict instead of a raw yes probability, the console labels non-integer score values, and the Test Lab explains each question under its id.
+
+### Fixed
+
+- The CLI and the web console render `noul` answers as a yes/no verdict with its confidence — `max(p, 1 - p)` — instead of the raw yes probability, so a confident "no" (p = 0.03) reads as 97% confident rather than 3% (issue #24). `answer_confidence` returns the same verdict confidence, keeping `min_confidence` thresholds consistent.
+- The console's score mapping recognises non-integer values: a raw model float (e.g. 1.5807) renders the rounded level label plus the raw value ("Serious (1.58)") instead of the bare number (issue #25).
+- The console's QUESTION column shows each question's instructions under its id instead of a bare id; `/api/test` now returns an `instructions` map (issue #26).
+
 ## [0.6.8] - 2026-12-24
 
 Patch release: the web console works again — a stray quote in the delete-profile button markup broke the entire embedded script, leaving the dashboard without login, profiles, presets or language toggle. CI now lints the console script so this class of breakage cannot ship again.
