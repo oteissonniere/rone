@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 use crate::client::run_preset;
 use rone::config::{Config, profile_from_env, render_profiles, resolve_target, single_profile};
 use rone::{
-    color::ColorMode, list_presets, load_preset_list, render_answers, render_batch, validate,
+    BatchEntry, color::ColorMode, list_presets, load_preset_list, render_answers, render_batch,
+    validate,
 };
 
 /// Protocol versions this server understands, newest first.
@@ -421,11 +422,16 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
     // and in text mode the numbered blocks are rendered directly so the
     // MCP output stays unchanged.
     let text = if common.as_json {
-        let with_latency: Vec<(String, BTreeMap<String, Value>, Duration)> = results
+        let entries: Vec<BatchEntry> = results
             .iter()
-            .map(|(state, answers)| (state.clone(), answers.clone(), Duration::ZERO))
+            .map(|(state, answers)| BatchEntry {
+                input: state.clone(),
+                answers: answers.clone(),
+                elapsed: Duration::ZERO,
+                error: None,
+            })
             .collect();
-        render_batch(&with_latency, &preset, true, ColorMode::off())
+        render_batch(&entries, &preset, true, ColorMode::off())
     } else {
         results
             .iter()

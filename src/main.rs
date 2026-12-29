@@ -12,10 +12,11 @@ use rone::config::{
     load_config, parse_profiles, profile_from_env, render_profiles, resolve_target, single_profile,
 };
 use rone::{
-    EvalResult, InstallKind, ModelList, build_request, exe_install_kind, format_duration,
-    is_up_to_date, list_presets, load_eval_cases, load_preset_list, parse_eval_cases, parse_vars,
-    preset_dirs, read_state, read_states, render_answers, render_batch, render_comparison,
-    render_eval_report, render_latency, render_models, render_presets, validate,
+    BatchEntry, EvalResult, InstallKind, ModelList, build_request, exe_install_kind,
+    format_duration, is_up_to_date, list_presets, load_eval_cases, load_preset_list,
+    parse_eval_cases, parse_vars, preset_dirs, read_state, read_states, render_answers,
+    render_batch, render_comparison, render_eval_report, render_latency, render_models,
+    render_presets, validate,
 };
 
 use crate::client::{get_json, request_url, run_preset};
@@ -407,7 +408,7 @@ async fn main() -> Result<()> {
             validate(&preset)?;
             let states = read_states(&file)?;
             let vars = parse_vars(&vars)?;
-            let mut results: Vec<(String, BTreeMap<String, Value>, Duration)> = Vec::new();
+            let mut results: Vec<BatchEntry> = Vec::new();
             let mut any_below = false;
             let total_started = Instant::now();
             // A request that fails mid-batch stops the run, but the answers
@@ -436,7 +437,12 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-                results.push((state.clone(), run.answers, run.elapsed));
+                results.push(BatchEntry {
+                    input: state.clone(),
+                    answers: run.answers,
+                    elapsed: run.elapsed,
+                    error: None,
+                });
             }
             if let Some((index, err)) = failure {
                 if results.is_empty() {

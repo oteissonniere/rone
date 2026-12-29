@@ -823,35 +823,59 @@ pub fn render_models(models: &[ModelInfo], colors: ColorMode) -> String {
     out
 }
 
-/// Render a batch of (input, answers, latency) triples: one numbered block
-/// per input in text mode, each followed by its `elapsed: ...` line, and a
-/// JSON array of `{"input", "answers"}` objects in JSON mode.
+/// One entry of a rendered batch: the input, the answers the model produced,
+/// the request latency, and an optional error when the input could not be
+/// answered. A failed entry carries `error` with empty `answers`, and its
+/// latency is ignored by the renderers.
+pub struct BatchEntry {
+    /// The input text that was sent.
+    pub input: String,
+    /// The answers extracted from the response; empty when the input failed.
+    pub answers: BTreeMap<String, Value>,
+    /// How long the request took; ignored when `error` is set.
+    pub elapsed: Duration,
+    /// The failure message when the input could not be answered.
+    pub error: Option<String>,
+}
+
+/// Render a batch of entries: one numbered block per input in text mode —
+/// each followed by its `elapsed: ...` line, or by its `error: ...` line when
+/// the input failed — and a JSON array of `{"input", "answers"}` objects for
+/// successes and `{"input", "error"}` objects for failures in JSON mode.
 pub fn render_batch(
-    results: &[(String, BTreeMap<String, Value>, Duration)],
+    entries: &[BatchEntry],
     preset: &Preset,
     as_json: bool,
     colors: ColorMode,
 ) -> String {
     if as_json {
-        let arr: Vec<Value> = results
+        let arr: Vec<Value> = entries
             .iter()
-            .map(|(input, answers, _)| json!({ "input": input, "answers": answers }))
+            .map(|entry| match &entry.error {
+                None => json!({ "input": &entry.input, "answers": &entry.answers }),
+                Some(err) => json!({ "input": &entry.input, "error": err }),
+            })
             .collect();
         return serde_json::to_string_pretty(&arr).unwrap_or_default();
     }
     let levels = score_levels(preset);
     let mut out = String::new();
-    for (i, (input, answers, elapsed)) in results.iter().enumerate() {
+    for (i, entry) in entries.iter().enumerate() {
         if i > 0 {
             out.push('\n');
         }
         out.push_str(&format!(
             "{}\n",
-            colors.bold(&format!("#{}: {input}", i + 1))
+            colors.bold(&format!("#{}: {}", i + 1, entry.input))
         ));
-        out.push_str(&render_answers_with(answers, &levels, false, colors));
-        out.push('\n');
-        out.push_str(&format!("{}\n", render_latency(*elapsed)));
+        match &entry.error {
+            None => {
+                out.push_str(&render_answers_with(&entry.answers, &levels, false, colors));
+                out.push('\n');
+                out.push_str(&format!("{}\n", render_latency(entry.elapsed)));
+            }
+            Some(err) => out.push_str(&format!("error: {err}\n")),
+        }
     }
     out
 }
@@ -1794,11 +1818,12 @@ instructions = "A human must handle this."
                 }
             }
         }));
-        let results = vec![(
-            "I was billed twice".to_string(),
+        let results = vec![BatchEntry {
+            input: "I was billed twice".to_string(),
             answers,
-            Duration::from_millis(842),
-        )];
+            elapsed: Duration::from_millis(842),
+            error: None,
+        }];
         let out = render_batch(&results, &bare_preset(), false, ColorMode::off());
         assert!(out.starts_with("#1: I was billed twice\n"));
         assert!(out.contains("*billing"));
@@ -1812,12 +1837,18 @@ instructions = "A human must handle this."
         let response = json!({"answers": {"a": {"noul": 0.5}}});
         let answers = extract_answers(&response);
         let results = vec![
-            (
-                "first".to_string(),
-                answers.clone(),
-                Duration::from_millis(11),
-            ),
-            ("second".to_string(), answers, Duration::from_millis(22)),
+            BatchEntry {
+                input: "first".to_string(),
+                answers: answers.clone(),
+                elapsed: Duration::from_millis(11),
+                error: None,
+            },
+            BatchEntry {
+                input: "second".to_string(),
+                answers,
+                elapsed: Duration::from_millis(22),
+                error: None,
+            },
         ];
         let out = render_batch(&results, &bare_preset(), true, ColorMode::off());
         let parsed: Value = serde_json::from_str(&out).unwrap();
@@ -1826,6 +1857,46 @@ instructions = "A human must handle this."
         assert_eq!(arr[0]["input"], "first");
         assert_eq!(arr[1]["input"], "second");
         assert_eq!(arr[0]["answers"]["a"]["noul"], 0.5);
+    }
+
+    #[test]
+    fn render_batch_marks_failed_entries() {
+        // Text mode: a failed block shows its error line instead of answers
+        // and latency.
+        let bad = BatchEntry {
+            input: "second".to_string(),
+            answers: BTreeMap::new(),
+            elapsed: Duration::ZERO,
+            error: Some("boom".to_string()),
+        };
+        let text = render_batch(&[bad], &bare_preset(), false, ColorMode::off());
+        assert_eq!(text, "#1: second\nerror: boom\n");
+
+        // JSON mode: a failure becomes {"input", "error"} with no answers.
+        let ok = BatchEntry {
+            input: "first".to_string(),
+            answers: extract_answers(&json!({"answers": {"a": {"noul": 0.5}}})),
+            elapsed: Duration::from_millis(11),
+            error: None,
+        };
+        let bad = BatchEntry {
+            input: "second".to_string(),
+            answers: BTreeMap::new(),
+            elapsed: Duration::ZERO,
+            error: Some("boom".to_string()),
+        };
+        let json_out = render_batch(&[ok, bad], &bare_preset(), true, ColorMode::off());
+        let parsed: Value = serde_json::from_str(&json_out).unwrap();
+        let arr = parsed.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["input"], "first");
+        assert_eq!(arr[0]["answers"]["a"]["noul"], 0.5);
+        assert_eq!(arr[1]["input"], "second");
+        assert_eq!(arr[1]["error"], "boom");
+        assert!(
+            arr[1].get("answers").is_none(),
+            "a failed entry carries no answers"
+        );
     }
 
     #[test]
