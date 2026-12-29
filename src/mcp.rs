@@ -14,11 +14,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::client::send;
+use crate::client::run_preset;
 use rone::config::{Config, profile_from_env, render_profiles, resolve_target, single_profile};
 use rone::{
-    below_threshold, build_request, color::ColorMode, extract_answers, list_presets,
-    load_preset_list, render_answers, render_batch, validate,
+    color::ColorMode, list_presets, load_preset_list, render_answers, render_batch, validate,
 };
 
 /// Protocol versions this server understands, newest first.
@@ -346,20 +345,12 @@ async fn ask_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcome>
 
     let preset = load_preset_list(&preset_name)?;
     validate(&preset)?;
-    let request = build_request(&target.model, &state, &preset, &vars)?;
-    let response = send(
-        &target.base_url,
-        &request,
-        target.api_key.as_deref(),
-        target.timeout,
-    )
-    .await?;
-    let answers = extract_answers(&response);
+    let run = run_preset(&target, &state, &preset, &vars).await?;
 
-    let text = render_answers(&answers, &preset, common.as_json, ColorMode::off());
+    let text = render_answers(&run.answers, &preset, common.as_json, ColorMode::off());
     let mut warnings = String::new();
     if let Some(min) = target.min_confidence {
-        for (id, conf) in &below_threshold(&answers, min) {
+        for (id, conf) in &run.below {
             match conf {
                 Some(c) => warnings.push_str(&format!(
                     "warning: answer '{id}': confidence {c:.2} is below threshold {min:.2}\n"
@@ -400,25 +391,16 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
     // obtained are still returned, followed by the error.
     let mut failure: Option<(usize, anyhow::Error)> = None;
     for (i, state) in states.iter().enumerate() {
-        let request = build_request(&target.model, state, &preset, &vars)?;
-        let response = match send(
-            &target.base_url,
-            &request,
-            target.api_key.as_deref(),
-            target.timeout,
-        )
-        .await
-        {
-            Ok(response) => response,
+        let run = match run_preset(&target, state, &preset, &vars).await {
+            Ok(run) => run,
             Err(err) if results.is_empty() => return Err(err.context("input #1 failed")),
             Err(err) => {
                 failure = Some((i + 1, err));
                 break;
             }
         };
-        let answers = extract_answers(&response);
         if let Some(min) = target.min_confidence {
-            for (id, conf) in &below_threshold(&answers, min) {
+            for (id, conf) in &run.below {
                 match conf {
                     Some(c) => warnings.push_str(&format!(
                         "warning: input #{}: answer '{id}': confidence {c:.2} is below threshold {min:.2}\n",
@@ -431,7 +413,7 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
                 }
             }
         }
-        results.push((state.clone(), answers));
+        results.push((state.clone(), run.answers));
     }
 
     // The latency line is a CLI-only feature: in JSON mode the batch is
