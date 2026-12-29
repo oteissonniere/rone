@@ -9,12 +9,11 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::client::{RunAllOpts, RunSlot, run_all, run_preset};
+use crate::client::{BatchReport, RunAllOpts, collect_batch, run_all, run_preset};
 use rone::config::{Config, profile_from_env, render_profiles, resolve_target, single_profile};
 use rone::{
     BatchEntry, Preset, color::ColorMode, list_presets, load_preset_list, render_answers,
@@ -383,7 +382,7 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
     let vars = arg_vars(args)?;
     let concurrency = arg_concurrency(args)?;
     let retries = arg_retries(args)?;
-    let continue_on_error = arg_continue_on_error(args);
+    let continue_on_error = arg_continue_on_error(args)?;
 
     // Resolve the target before loading the preset so an unknown profile
     // fails fast without any network access.
@@ -409,62 +408,27 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
     )
     .await?;
 
-    let mut entries: Vec<BatchEntry> = Vec::with_capacity(slots.len());
-    let mut warnings = String::new();
-    // The first failed input, if any: the run stops there unless
-    // continue_on_error is set, but the answers already obtained are still
-    // reported, followed by the error.
-    let mut failure: Option<(usize, anyhow::Error)> = None;
-    let mut not_sent = 0usize;
-    for (i, slot) in slots.into_iter().enumerate() {
-        match slot {
-            RunSlot::Done(run) => {
-                if let Some(min) = target.min_confidence {
-                    for (id, conf) in &run.below {
-                        match conf {
-                            Some(c) => warnings.push_str(&format!(
-                                "warning: input #{}: answer '{id}': confidence {c:.2} is below threshold {min:.2}\n",
-                                i + 1
-                            )),
-                            None => warnings.push_str(&format!(
-                                "warning: input #{}: answer '{id}': no confidence reported, threshold is {min:.2}\n",
-                                i + 1
-                            )),
-                        }
-                    }
-                }
-                entries.push(BatchEntry {
-                    input: states[i].clone(),
-                    answers: run.answers,
-                    elapsed: run.elapsed,
-                    error: None,
-                });
-            }
-            RunSlot::Failed(err) => {
-                let message = format!("{err:#}");
-                if failure.is_none() {
-                    failure = Some((i + 1, err));
-                }
-                entries.push(BatchEntry {
-                    input: states[i].clone(),
-                    answers: BTreeMap::new(),
-                    elapsed: Duration::ZERO,
-                    error: Some(message),
-                });
-            }
-            RunSlot::NotSent => {
-                not_sent += 1;
-                entries.push(BatchEntry {
-                    input: states[i].clone(),
-                    answers: BTreeMap::new(),
-                    elapsed: Duration::ZERO,
-                    error: Some(
-                        "not sent: an earlier input failed and the batch stopped".to_string(),
-                    ),
-                });
-            }
-        }
-    }
+    // Tally the slots into one report shared with the CLI: counts, warnings
+    // and first failure all come from collect_batch, so the two façades
+    // cannot drift apart.
+    let report = collect_batch(slots, &states, target.min_confidence);
+    let BatchReport {
+        entries,
+        warnings,
+        done,
+        failed,
+        not_sent,
+        first_failure,
+    } = report;
+    // with_warnings prepends the warnings as text lines, so join them with a
+    // trailing newline the way the CLI prints them to stderr.
+    let warnings = if warnings.is_empty() {
+        String::new()
+    } else {
+        let mut joined = warnings.join("\n");
+        joined.push('\n');
+        joined
+    };
 
     // The latency line is a CLI-only feature: in JSON mode the batch is
     // rendered through render_batch (the duration is ignored there), and in
@@ -481,32 +445,31 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
 
     let mut outcome;
     let mut error_message: Option<String> = None;
-    let had_failure = failure.is_some();
-    if let Some((index, err)) = failure {
+    let had_failure = first_failure.is_some();
+    if let Some((index, err)) = first_failure {
         if !continue_on_error {
             // Show the answers obtained before the failure, then stop. The
             // first input failing leaves nothing to show: the error is the
             // whole outcome.
-            let done: Vec<BatchEntry> = entries
+            let done_entries: Vec<BatchEntry> = entries
                 .iter()
                 .filter(|entry| entry.error.is_none())
                 .cloned()
                 .collect();
-            if done.is_empty() {
+            if done_entries.is_empty() {
                 return Err(err.context(format!("input #{index} failed")));
             }
+            // Account for every input: obtained, failed and not sent, so no
+            // failure is hidden behind the first one.
             error_message = Some(format!(
-                "Error: input #{index} failed: {err:#} (the {} result(s) above were obtained before \
-                 it; the remaining {} input(s) were not sent)\n",
-                done.len(),
-                not_sent,
+                "Error: input #{index} failed: {err:#} ({done} result(s) obtained before it; \
+                 {failed} input(s) failed; {not_sent} input(s) not sent)\n"
             ));
-            outcome = with_warnings(render(&done), warnings, common.as_json);
+            outcome = with_warnings(render(&done_entries), warnings, common.as_json);
         } else {
             // continue_on_error: every input has an entry, the failures are
             // error blocks; the outcome is still flagged so the caller sees
             // the failure.
-            let failed = entries.iter().filter(|entry| entry.error.is_some()).count();
             error_message = Some(format!(
                 "Error: {failed} of {} input(s) failed\n",
                 entries.len()
@@ -537,13 +500,15 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
 fn render_batch_text(entries: &[BatchEntry], preset: &Preset) -> String {
     entries
         .iter()
-        .enumerate()
-        .map(|(i, entry)| {
+        .map(|entry| {
             let body = match &entry.error {
                 None => render_answers(&entry.answers, preset, false, ColorMode::off()),
                 Some(err) => format!("error: {err}"),
             };
-            format!("#{}: {}\n{}", i + 1, entry.input, body)
+            // Label with the entry's original number, so a partial render (a
+            // stop-mode run showing only the inputs obtained before a failure)
+            // keeps the numbers the inputs were sent with.
+            format!("#{}: {}\n{}", entry.index, entry.input, body)
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -574,11 +539,16 @@ fn arg_retries(args: &Value) -> Result<u32> {
     u32::try_from(n).with_context(|| "'retries' must fit in a u32")
 }
 
-/// Optional `continue_on_error` argument: a boolean, default false.
-fn arg_continue_on_error(args: &Value) -> bool {
-    args.get("continue_on_error")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
+/// Optional `continue_on_error` argument: a boolean, default false. A value
+/// that is not a boolean is an error, like the other typed arguments, so a
+/// string such as `"true"` is rejected instead of silently defaulting.
+fn arg_continue_on_error(args: &Value) -> Result<bool> {
+    match args.get("continue_on_error") {
+        None => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .with_context(|| "'continue_on_error' must be a boolean"),
+    }
 }
 
 /// Required string argument: trimmed, non-empty.
@@ -877,6 +847,21 @@ mod tests {
             let resp = handle(&msg, None).await.unwrap();
             assert_eq!(resp["result"]["isError"], true, "arguments {bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_a_non_boolean_continue_on_error() {
+        // A string such as "true" must be rejected, not silently defaulted,
+        // like the other typed arguments.
+        let msg = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"batch","arguments":{"preset":"triage","states":["x"],"continue_on_error":"true"}}}"#;
+        let resp = handle(msg, None).await.unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("'continue_on_error' must be a boolean")
+        );
     }
 
     #[tokio::test]

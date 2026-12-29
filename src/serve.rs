@@ -1678,7 +1678,7 @@ async fn api_test(
     }
 
     // No retries: a single console test fails fast so the editor sees the error.
-    let run = match run_request(&target, &request, 0).await {
+    let run = match run_request(&target, &request, 0, None).await {
         Ok(run) => run,
         Err(err) => return error_response(StatusCode::BAD_GATEWAY, &format!("{err:#}")),
     };

@@ -19,7 +19,9 @@ use rone::{
     render_presets, validate,
 };
 
-use crate::client::{RunAllOpts, RunSlot, get_json, request_url, run_all, run_preset};
+use crate::client::{
+    BatchReport, RunAllOpts, RunSlot, collect_batch, get_json, request_url, run_all, run_preset,
+};
 
 mod client;
 mod mcp;
@@ -462,83 +464,41 @@ async fn main() -> Result<()> {
             )
             .await?;
 
-            // Walk the slots in input order whatever the completion order:
-            // tally the outcomes, emit the confidence warnings, and build one
-            // renderable entry per input.
-            let mut entries: Vec<BatchEntry> = Vec::with_capacity(slots.len());
-            let mut any_below = false;
-            let mut first_failure: Option<(usize, anyhow::Error)> = None;
-            let mut done_count = 0usize;
-            let mut not_sent_count = 0usize;
-            for (i, slot) in slots.into_iter().enumerate() {
-                match slot {
-                    RunSlot::Done(run) => {
-                        done_count += 1;
-                        if let Some(min) = target.min_confidence {
-                            for (id, conf) in &run.below {
-                                any_below = true;
-                                match conf {
-                                    Some(c) => eprintln!(
-                                        "warning: input #{}: answer '{id}': confidence {c:.2} is below threshold {min:.2}",
-                                        i + 1
-                                    ),
-                                    None => eprintln!(
-                                        "warning: input #{}: answer '{id}': no confidence reported, threshold is {min:.2}",
-                                        i + 1
-                                    ),
-                                };
-                            }
-                        }
-                        entries.push(BatchEntry {
-                            input: states[i].clone(),
-                            answers: run.answers,
-                            elapsed: run.elapsed,
-                            error: None,
-                        });
-                    }
-                    RunSlot::Failed(err) => {
-                        let message = format!("{err:#}");
-                        if first_failure.is_none() {
-                            first_failure = Some((i + 1, err));
-                        }
-                        entries.push(BatchEntry {
-                            input: states[i].clone(),
-                            answers: BTreeMap::new(),
-                            elapsed: Duration::ZERO,
-                            error: Some(message),
-                        });
-                    }
-                    RunSlot::NotSent => {
-                        not_sent_count += 1;
-                        entries.push(BatchEntry {
-                            input: states[i].clone(),
-                            answers: BTreeMap::new(),
-                            elapsed: Duration::ZERO,
-                            error: Some(
-                                "not sent: an earlier input failed and the batch stopped"
-                                    .to_string(),
-                            ),
-                        });
-                    }
-                }
+            // Tally the slots into one report shared with the MCP server:
+            // counts, warnings and first failure all come from collect_batch,
+            // so the two façades cannot drift apart.
+            let report = collect_batch(slots, &states, target.min_confidence);
+            let BatchReport {
+                entries,
+                warnings,
+                done,
+                failed,
+                not_sent,
+                first_failure,
+            } = report;
+            for warning in &warnings {
+                eprintln!("{warning}");
             }
+            let any_below = !warnings.is_empty();
 
             if let Some((index, err)) = first_failure {
                 if !continue_on_error {
                     // Show the answers obtained before the failure, then stop.
-                    let done: Vec<BatchEntry> = entries
+                    // The renderers keep each entry's original number, so a
+                    // partial render still labels inputs as they were sent.
+                    let done_entries: Vec<BatchEntry> = entries
                         .iter()
                         .filter(|entry| entry.error.is_none())
                         .cloned()
                         .collect();
-                    if done.is_empty() {
+                    if done_entries.is_empty() {
                         return Err(err.context(format!("input #{index} failed")));
                     }
-                    println!("{}", render_batch(&done, &preset, json, colors));
+                    println!("{}", render_batch(&done_entries, &preset, json, colors));
+                    // Account for every input: obtained, failed and not sent,
+                    // so no failure is hidden behind the first one.
                     return Err(err.context(format!(
-                        "input #{index} failed: the {} result(s) above were obtained; \
-                         the remaining {} input(s) were not sent",
-                        done_count, not_sent_count
+                        "input #{index} failed: {done} result(s) obtained, {failed} input(s) failed, {not_sent} input(s) not sent"
                     )));
                 }
                 // --continue-on-error: every input has an entry, the failures
@@ -556,7 +516,8 @@ async fn main() -> Result<()> {
             }
             if any_below {
                 // Exit code 3: answers received, but at least one is below the
-                // confidence threshold.
+                // confidence threshold. A failure would exit 4 first, so 3 and
+                // 4 never coincide.
                 std::process::exit(3);
             }
         }

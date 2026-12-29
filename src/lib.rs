@@ -823,12 +823,16 @@ pub fn render_models(models: &[ModelInfo], colors: ColorMode) -> String {
     out
 }
 
-/// One entry of a rendered batch: the input, the answers the model produced,
-/// the request latency, and an optional error when the input could not be
-/// answered. A failed entry carries `error` with empty `answers`, and its
-/// latency is ignored by the renderers.
+/// One entry of a rendered batch: the input's position in the batch, the
+/// input text, the answers the model produced, the request latency, and an
+/// optional error when the input could not be answered. A failed entry
+/// carries `error` with empty `answers`, and its latency is ignored by the
+/// renderers.
 #[derive(Clone)]
 pub struct BatchEntry {
+    /// The input's 1-based number in the batch. The renderers label each
+    /// block with it, so rendering a subset keeps the original numbers.
+    pub index: usize,
     /// The input text that was sent.
     pub input: String,
     /// The answers extracted from the response; empty when the input failed.
@@ -867,7 +871,7 @@ pub fn render_batch(
         }
         out.push_str(&format!(
             "{}\n",
-            colors.bold(&format!("#{}: {}", i + 1, entry.input))
+            colors.bold(&format!("#{}: {}", entry.index, entry.input))
         ));
         match &entry.error {
             None => {
@@ -1820,6 +1824,7 @@ instructions = "A human must handle this."
             }
         }));
         let results = vec![BatchEntry {
+            index: 1,
             input: "I was billed twice".to_string(),
             answers,
             elapsed: Duration::from_millis(842),
@@ -1839,12 +1844,14 @@ instructions = "A human must handle this."
         let answers = extract_answers(&response);
         let results = vec![
             BatchEntry {
+                index: 1,
                 input: "first".to_string(),
                 answers: answers.clone(),
                 elapsed: Duration::from_millis(11),
                 error: None,
             },
             BatchEntry {
+                index: 2,
                 input: "second".to_string(),
                 answers,
                 elapsed: Duration::from_millis(22),
@@ -1865,6 +1872,7 @@ instructions = "A human must handle this."
         // Text mode: a failed block shows its error line instead of answers
         // and latency.
         let bad = BatchEntry {
+            index: 1,
             input: "second".to_string(),
             answers: BTreeMap::new(),
             elapsed: Duration::ZERO,
@@ -1875,12 +1883,14 @@ instructions = "A human must handle this."
 
         // JSON mode: a failure becomes {"input", "error"} with no answers.
         let ok = BatchEntry {
+            index: 1,
             input: "first".to_string(),
             answers: extract_answers(&json!({"answers": {"a": {"noul": 0.5}}})),
             elapsed: Duration::from_millis(11),
             error: None,
         };
         let bad = BatchEntry {
+            index: 2,
             input: "second".to_string(),
             answers: BTreeMap::new(),
             elapsed: Duration::ZERO,
@@ -1897,6 +1907,43 @@ instructions = "A human must handle this."
         assert!(
             arr[1].get("answers").is_none(),
             "a failed entry carries no answers"
+        );
+    }
+
+    #[test]
+    fn render_batch_keeps_original_numbers_for_a_partial_subset() {
+        // A stop-mode run shows only the inputs obtained before a failure,
+        // so the entries are a subset with gaps. Each block must still carry
+        // the number the input was sent with, not its position in the subset.
+        let answers = extract_answers(&json!({"answers": {"a": {"noul": 0.5}}}));
+        let entries = vec![
+            BatchEntry {
+                index: 1,
+                input: "first".to_string(),
+                answers: answers.clone(),
+                elapsed: Duration::from_millis(10),
+                error: None,
+            },
+            BatchEntry {
+                index: 4,
+                input: "fourth".to_string(),
+                answers,
+                elapsed: Duration::from_millis(20),
+                error: None,
+            },
+        ];
+        let out = render_batch(&entries, &bare_preset(), false, ColorMode::off());
+        assert!(
+            out.contains("#1: first"),
+            "the first block keeps number 1, got: {out}"
+        );
+        assert!(
+            out.contains("#4: fourth"),
+            "the second block keeps number 4, not 2, got: {out}"
+        );
+        assert!(
+            !out.contains("#2:"),
+            "no block is renumbered to 2, got: {out}"
         );
     }
 
