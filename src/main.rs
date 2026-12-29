@@ -14,11 +14,14 @@ use rone::config::{
 use rone::{
     EvalResult, InstallKind, ModelList, below_threshold, build_request, exe_install_kind,
     extract_answers, format_duration, is_up_to_date, list_presets, load_eval_cases,
-    load_preset_list, parse_endpoint_response, parse_eval_cases, parse_vars, preset_dirs,
-    read_state, read_states, render_answers, render_batch, render_comparison, render_eval_report,
-    render_latency, render_models, render_presets, validate,
+    load_preset_list, parse_eval_cases, parse_vars, preset_dirs, read_state, read_states,
+    render_answers, render_batch, render_comparison, render_eval_report, render_latency,
+    render_models, render_presets, validate,
 };
 
+use crate::client::{get_json, request_url, send};
+
+mod client;
 mod mcp;
 mod serve;
 
@@ -221,9 +224,6 @@ const INSTALL_SCRIPT_ONE_LINER: &str =
 const GITHUB_RELEASES_LATEST_URL: &str =
     "https://api.github.com/repos/oteissonniere/rone/releases/latest";
 
-/// The User-Agent sent with every HTTP request (GitHub's API rejects requests without one).
-const USER_AGENT: &str = concat!("rone/", env!("CARGO_PKG_VERSION"));
-
 /// The `tag_name` of the latest published release on GitHub (e.g. `"v0.2.1"`),
 /// or `None` when it cannot be fetched (no network). An unauthenticated one-shot
 /// check stays well within GitHub's per-IP rate limit.
@@ -246,60 +246,6 @@ fn parse_confidence(value: &str) -> Result<f64, String> {
         return Err(format!("'{value}' must be between 0 and 1"));
     }
     Ok(v)
-}
-
-/// The full URL of the /v1/systemone endpoint for a base URL.
-fn request_url(base_url: &str) -> String {
-    format!("{}/systemone", base_url.trim_end_matches('/'))
-}
-
-async fn send(
-    base_url: &str,
-    request: &Value,
-    api_key: Option<&str>,
-    timeout: Option<u64>,
-) -> Result<Value> {
-    let url = request_url(base_url);
-    let mut builder = reqwest::Client::builder();
-    if let Some(t) = timeout {
-        builder = builder.timeout(Duration::from_secs(t));
-    }
-    let client = builder.build().context("failed to build HTTP client")?;
-    let mut req = client.post(&url).json(request);
-    if let Some(key) = api_key {
-        req = req.header("Authorization", format!("Bearer {key}"));
-    }
-    let resp = req
-        .send()
-        .await
-        .with_context(|| format!("failed to reach {url}"))?;
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .with_context(|| format!("failed to read the response from {url}"))?;
-    parse_endpoint_response(&url, status.is_success(), &status.to_string(), &body)
-}
-
-/// GET a JSON document, adding a Bearer header when an API key is set.
-async fn get_json<T: serde::de::DeserializeOwned>(
-    url: &str,
-    api_key: Option<&str>,
-    timeout: Option<u64>,
-) -> Result<T> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout.unwrap_or(30)))
-        .build()?;
-    let mut request = client.get(url).header("User-Agent", USER_AGENT);
-    if let Some(key) = api_key.filter(|key| !key.is_empty()) {
-        request = request.bearer_auth(key);
-    }
-    let response = request.send().await?;
-    let status = response.status();
-    if !status.is_success() {
-        bail!("server returned {status}");
-    }
-    Ok(response.json().await?)
 }
 
 #[tokio::main]
