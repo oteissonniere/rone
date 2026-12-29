@@ -413,16 +413,17 @@ live endpoint):
   retried), and `--continue-on-error` keeps going past a failed input and
   reports it as an error block instead of stopping the run. By default the
   first failure stops the run and the inputs behind it are not sent, but the
-  answers already obtained are still printed before the error. A failed input
-  makes the command exit with code `4` (it takes precedence over the `3` of a
-  low confidence).
+  answers already obtained are still printed before the error, and the command
+  exits with code `1`. With `--continue-on-error` the run completes and exits
+  with code `4` when any input failed (taking precedence over the `3` of a low
+  confidence).
 - **Eval mode**: `rone eval` runs a preset over a labeled dataset (a JSON
   array of `{"input", "expected"}` objects, from `--file` or stdin) and
   reports per-question accuracy plus the list of misses, so you can check
   how a preset/model pair behaves before relying on it; `--json` emits the
   same report as a JSON object for scripts. `--concurrency N` runs the cases
   in parallel and `--retries N` re-attempts retryable failures (the eval
-  stops at the first failure; a failed case exits with code `4`).
+  stops at the first failure, and a failed case exits with code `1`).
 - **Profiles**: a config file (`rone.toml`) defines named server/model
   profiles (`base_url`, `model`, `min_confidence`, `api_key`, `timeout`);
   pick one with `--profile` (or the `RONE_PROFILE` environment variable) or
