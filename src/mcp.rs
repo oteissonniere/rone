@@ -14,10 +14,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
+use crate::client::send;
 use rone::config::{Config, profile_from_env, render_profiles, resolve_target, single_profile};
 use rone::{
     below_threshold, build_request, color::ColorMode, extract_answers, list_presets,
-    load_preset_list, parse_endpoint_response, render_answers, render_batch, validate,
+    load_preset_list, render_answers, render_batch, validate,
 };
 
 /// Protocol versions this server understands, newest first.
@@ -579,35 +580,6 @@ fn common_args(args: &Value) -> Result<CommonArgs> {
         min_confidence,
         profile,
     })
-}
-
-/// POST a `/v1/systemone` request. (Duplicated from the CLI on purpose: the
-/// library stays HTTP-free.)
-async fn send(
-    base_url: &str,
-    request: &Value,
-    api_key: Option<&str>,
-    timeout: Option<u64>,
-) -> Result<Value> {
-    let url = format!("{}/systemone", base_url.trim_end_matches('/'));
-    let client = reqwest::Client::new();
-    let mut req = client.post(&url).json(request);
-    if let Some(t) = timeout {
-        req = req.timeout(Duration::from_secs(t));
-    }
-    if let Some(key) = api_key {
-        req = req.header("Authorization", format!("Bearer {key}"));
-    }
-    let resp = req
-        .send()
-        .await
-        .with_context(|| format!("failed to reach {url}"))?;
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .with_context(|| format!("failed to read the response from {url}"))?;
-    parse_endpoint_response(&url, status.is_success(), &status.to_string(), &body)
 }
 
 #[cfg(test)]

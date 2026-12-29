@@ -35,8 +35,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use crate::client::send;
 use crate::mcp;
 use axum::{
     Router,
@@ -60,8 +61,8 @@ use rone::config::{
 };
 use rone::{
     below_threshold, build_request, extract_answers, find_preset, level_label, list_presets,
-    load_preset_file, load_preset_with_source, parse_endpoint_response, parse_preset, preset_dirs,
-    read_state, score_levels, validate, validate_preset_name,
+    load_preset_file, load_preset_with_source, parse_preset, preset_dirs, read_state,
+    score_levels, validate, validate_preset_name,
 };
 
 /// What the console currently shows: the active config and preset names.
@@ -1603,37 +1604,6 @@ struct TestBody {
     vars: BTreeMap<String, String>,
 }
 
-/// Sends the built request to `{base_url}/systemone`, mirroring the send step
-/// of `rone ask`: same URL shape, Bearer header when a profile carries an API
-/// key, same error messages. Returns the parsed JSON body of the response.
-async fn post_systemone(
-    base_url: &str,
-    request: &Value,
-    api_key: Option<&str>,
-    timeout: Option<u64>,
-) -> Result<Value> {
-    let url = format!("{}/systemone", base_url.trim_end_matches('/'));
-    let mut builder = reqwest::Client::builder();
-    if let Some(seconds) = timeout {
-        builder = builder.timeout(Duration::from_secs(seconds));
-    }
-    let client = builder.build().context("failed to build the HTTP client")?;
-    let mut request_builder = client.post(&url).json(request);
-    if let Some(key) = api_key {
-        request_builder = request_builder.header("Authorization", format!("Bearer {key}"));
-    }
-    let response = request_builder
-        .send()
-        .await
-        .with_context(|| format!("failed to reach {url}"))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .with_context(|| format!("failed to read the response from {url}"))?;
-    parse_endpoint_response(&url, status.is_success(), &status.to_string(), &body)
-}
-
 /// `POST /api/test`: run the same request chain as `rone ask` for one preset —
 /// load it, resolve the profile, build the request, then either return it
 /// untouched (`dry_run`) or send it to `/v1/systemone`, extract the answers and
@@ -1706,13 +1676,8 @@ async fn api_test(
     }
 
     let started = Instant::now();
-    let response = match post_systemone(
-        &target.base_url,
-        &request,
-        target.api_key.as_deref(),
-        target.timeout,
-    )
-    .await
+    let response = match send(&target.base_url, &request, target.api_key.as_deref(), target.timeout)
+        .await
     {
         Ok(response) => response,
         Err(err) => return error_response(StatusCode::BAD_GATEWAY, &format!("{err:#}")),
