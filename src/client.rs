@@ -2,10 +2,11 @@
 //! and the embedded console.
 //!
 //! The library (`rone`) stays free of HTTP — everything that talks to a
-//! `/v1/systemone` endpoint lives here. [`run_preset`] carries the whole
-//! chain (build the request, send it, extract the answers, check the
-//! confidence threshold), so the three façades cannot drift apart, and the
-//! `reqwest::Client` is built once so its connection pool is shared.
+//! `/v1/systemone` endpoint lives here. [`run_request`] carries the send
+//! chain (POST the request, extract the answers, check the confidence
+//! threshold) and [`run_preset`] adds the build on top, so the three façades
+//! cannot drift apart; the `reqwest::Client` is built once so its connection
+//! pool is shared.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -52,19 +53,14 @@ pub(crate) struct RunOutcome {
     pub below: Vec<(String, Option<f64>)>,
 }
 
-/// Run one preset on one input: build the request, POST it to
+/// Run one pre-built request through the endpoint: POST it to
 /// `{base_url}/systemone`, extract the answers and check the confidence
-/// threshold. This is the whole chain in one place — the CLI, the MCP tools
-/// and the console call it instead of repeating it, so a change here applies
-/// to all three.
-pub(crate) async fn run_preset(
-    target: &Target,
-    state: &str,
-    preset: &Preset,
-    vars: &BTreeMap<String, String>,
-) -> Result<RunOutcome> {
+/// threshold. The caller builds the request with [`rone::build_request`];
+/// keeping the build outside lets a façade that already built the request
+/// (the console's dry-run and its 400 classification) send the very same
+/// request instead of building it twice.
+pub(crate) async fn run_request(target: &Target, request: &Value) -> Result<RunOutcome> {
     let client = http()?;
-    let request = build_request(&target.model, state, preset, vars)?;
     let url = request_url(&target.base_url);
     let mut req = client.post(&url).json(&request);
     // An empty key means "no key": never send an empty Bearer header.
@@ -100,6 +96,20 @@ pub(crate) async fn run_preset(
     })
 }
 
+/// Run one preset on one input: build the request, then [`run_request`] it.
+/// The single-input façades (`rone ask`, the MCP `ask` tool) call this; the
+/// console and the batch run pre-build requests and call [`run_request`]
+/// directly.
+pub(crate) async fn run_preset(
+    target: &Target,
+    state: &str,
+    preset: &Preset,
+    vars: &BTreeMap<String, String>,
+) -> Result<RunOutcome> {
+    let request = build_request(&target.model, state, preset, vars)?;
+    run_request(target, &request).await
+}
+
 /// GET a JSON document, adding a Bearer header when an API key is set.
 /// Used by the CLI for the GitHub upgrade check and `rone models`.
 pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(
@@ -125,7 +135,81 @@ pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
-    use super::{http, request_url};
+    use std::sync::{Arc, Mutex};
+
+    use axum::Json;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use serde_json::json;
+
+    use rone::config::Target;
+    use rone::{Preset, QuestionDef, QuestionType};
+
+    use super::{http, request_url, run_preset};
+
+    /// A fake `/v1/systemone` endpoint on a random port: every request is
+    /// answered with the canned `body`, and the headers it carried are
+    /// captured so a test can assert what was sent.
+    async fn fake_endpoint(body: serde_json::Value) -> (String, Arc<Mutex<Vec<HeaderMap>>>) {
+        let captured: Arc<Mutex<Vec<HeaderMap>>> = Arc::new(Mutex::new(Vec::new()));
+        let app = {
+            let captured = captured.clone();
+            let body = body.clone();
+            axum::Router::new().route(
+                "/systemone",
+                post(move |headers: HeaderMap| {
+                    let captured = captured.clone();
+                    let body = body.clone();
+                    async move {
+                        captured
+                            .lock()
+                            .expect("capture lock poisoned")
+                            .push(headers);
+                        (StatusCode::OK, Json(body))
+                    }
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the fake endpoint");
+        let port = listener.local_addr().expect("local address").port();
+        // Bound before spawn: the OS queues incoming connections until the
+        // server starts accepting, so there is no race with the request.
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve the fake endpoint");
+        });
+        (format!("http://127.0.0.1:{port}"), captured)
+    }
+
+    fn target(base_url: &str, api_key: Option<&str>, min_confidence: Option<f64>) -> Target {
+        Target {
+            base_url: base_url.to_string(),
+            model: "mock".to_string(),
+            min_confidence,
+            api_key: api_key.map(str::to_string),
+            timeout: None,
+        }
+    }
+
+    /// One noul question, enough for a request to build.
+    fn preset() -> Preset {
+        Preset {
+            questions: [(
+                "q1".to_string(),
+                QuestionDef {
+                    kind: QuestionType::Noul,
+                    instructions: "decide".to_string(),
+                    options: Vec::new(),
+                    criteria: Default::default(),
+                    levels: Vec::new(),
+                },
+            )]
+            .into(),
+        }
+    }
 
     #[test]
     fn request_url_appends_the_endpoint() {
@@ -148,5 +232,53 @@ mod tests {
         let first = http().expect("the client builds");
         let second = http().expect("the client builds");
         assert!(std::ptr::eq(first, second), "the client must be shared");
+    }
+
+    #[tokio::test]
+    async fn run_preset_sends_no_bearer_header_for_an_empty_key() {
+        let (base_url, captured) = fake_endpoint(json!({ "answers": {} })).await;
+        let target = target(&base_url, Some(""), None);
+        run_preset(&target, "state", &preset(), &Default::default())
+            .await
+            .expect("the run succeeds");
+        let headers = captured.lock().expect("capture lock poisoned");
+        assert!(
+            headers[0].get("authorization").is_none(),
+            "an empty key must not send an empty Bearer header, got {:?}",
+            headers[0].get("authorization")
+        );
+    }
+
+    #[tokio::test]
+    async fn run_preset_sends_the_key_as_a_bearer_header() {
+        let (base_url, captured) = fake_endpoint(json!({ "answers": {} })).await;
+        let target = target(&base_url, Some("secret"), None);
+        run_preset(&target, "state", &preset(), &Default::default())
+            .await
+            .expect("the run succeeds");
+        let headers = captured.lock().expect("capture lock poisoned");
+        assert_eq!(
+            headers[0]
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn run_preset_reports_answers_below_the_threshold() {
+        let (base_url, _captured) = fake_endpoint(json!({
+            "answers": { "q1": { "confidence": 0.5 }, "q2": { "confidence": 0.9 } }
+        }))
+        .await;
+        let target = target(&base_url, None, Some(0.8));
+        let run = run_preset(&target, "state", &preset(), &Default::default())
+            .await
+            .expect("the run succeeds");
+        assert_eq!(
+            run.below,
+            vec![("q1".to_string(), Some(0.5))],
+            "only q1 is below 0.8; q2 is above"
+        );
     }
 }
