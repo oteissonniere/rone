@@ -2,8 +2,10 @@
 //! and the embedded console.
 //!
 //! The library (`rone`) stays free of HTTP — everything that talks to a
-//! `/v1/systemone` endpoint lives here, so the request chain exists once and
-//! cannot drift between callers.
+//! `/v1/systemone` endpoint lives here, so the send path (endpoint URL, auth
+//! header, timeout, response parsing) exists once and cannot drift between
+//! callers. The rest of the chain — building the request, extracting answers,
+//! threshold checks — still lives with each caller.
 
 use std::time::Duration;
 
@@ -12,7 +14,8 @@ use serde_json::Value;
 
 use rone::parse_endpoint_response;
 
-/// The User-Agent sent with every HTTP request (GitHub's API rejects requests without one).
+/// The User-Agent for the HTTP requests that need one: GitHub's API rejects
+/// requests without it. [`send`] does not set it; [`get_json`] does.
 pub(crate) const USER_AGENT: &str = concat!("rone/", env!("CARGO_PKG_VERSION"));
 
 /// The full URL of the /v1/systemone endpoint for a base URL.
