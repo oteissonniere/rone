@@ -35,9 +35,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
-use crate::client::send;
+use crate::client::run_preset;
 use crate::mcp;
 use axum::{
     Router,
@@ -60,9 +59,9 @@ use rone::config::{
     Config, Profile, config_home, load_config, resolve_config_path, resolve_target,
 };
 use rone::{
-    below_threshold, build_request, extract_answers, find_preset, level_label, list_presets,
-    load_preset_file, load_preset_with_source, parse_preset, preset_dirs, read_state, score_levels,
-    validate, validate_preset_name,
+    build_request, find_preset, level_label, list_presets, load_preset_file,
+    load_preset_with_source, parse_preset, preset_dirs, read_state, score_levels, validate,
+    validate_preset_name,
 };
 
 /// What the console currently shows: the active config and preset names.
@@ -1658,6 +1657,10 @@ async fn api_test(
         Ok(target) => target,
         Err(err) => return error_response(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     };
+    // Build once here: a dry-run answer returns the request, and a build
+    // error is a 400 (bad input), not a 502. run_preset builds the request
+    // again for the send — pure and deterministic, so it cannot fail where
+    // this build succeeded.
     let request = match build_request(&target.model, &state, &preset, &body.vars) {
         Ok(request) => request,
         Err(err) => return error_response(StatusCode::BAD_REQUEST, &format!("{err:#}")),
@@ -1675,24 +1678,15 @@ async fn api_test(
         );
     }
 
-    let started = Instant::now();
-    let response = match send(
-        &target.base_url,
-        &request,
-        target.api_key.as_deref(),
-        target.timeout,
-    )
-    .await
-    {
-        Ok(response) => response,
+    let run = match run_preset(&target, &state, &preset, &body.vars).await {
+        Ok(run) => run,
         Err(err) => return error_response(StatusCode::BAD_GATEWAY, &format!("{err:#}")),
     };
-    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let elapsed_ms = run.elapsed.as_secs_f64() * 1000.0;
 
-    let answers = extract_answers(&response);
     let mut warnings: Vec<String> = Vec::new();
     if let Some(min) = target.min_confidence {
-        for (id, confidence) in below_threshold(&answers, min) {
+        for (id, confidence) in &run.below {
             match confidence {
                 Some(confidence) => warnings.push(format!(
                     "answer '{id}': confidence {confidence:.2} is below threshold {min:.2}",
@@ -1722,7 +1716,7 @@ async fn api_test(
             "preset": body.preset,
             "model": target.model,
             "dry_run": false,
-            "answers": answers,
+            "answers": run.answers,
             "levels": levels,
             "instructions": instructions,
             "elapsed_ms": elapsed_ms,

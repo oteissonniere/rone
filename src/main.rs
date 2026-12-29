@@ -12,14 +12,13 @@ use rone::config::{
     load_config, parse_profiles, profile_from_env, render_profiles, resolve_target, single_profile,
 };
 use rone::{
-    EvalResult, InstallKind, ModelList, below_threshold, build_request, exe_install_kind,
-    extract_answers, format_duration, is_up_to_date, list_presets, load_eval_cases,
-    load_preset_list, parse_eval_cases, parse_vars, preset_dirs, read_state, read_states,
-    render_answers, render_batch, render_comparison, render_eval_report, render_latency,
-    render_models, render_presets, validate,
+    EvalResult, InstallKind, ModelList, build_request, exe_install_kind, format_duration,
+    is_up_to_date, list_presets, load_eval_cases, load_preset_list, parse_eval_cases, parse_vars,
+    preset_dirs, read_state, read_states, render_answers, render_batch, render_comparison,
+    render_eval_report, render_latency, render_models, render_presets, validate,
 };
 
-use crate::client::{get_json, request_url, send};
+use crate::client::{get_json, request_url, run_preset};
 
 mod client;
 mod mcp;
@@ -326,9 +325,9 @@ async fn main() -> Result<()> {
                     api_key.as_deref(),
                     timeout,
                 )?;
-                let request = build_request(&target.model, &state, &preset, &vars)?;
                 if dry_run {
                     // Show the exact request without sending it.
+                    let request = build_request(&target.model, &state, &preset, &vars)?;
                     if dry_printed {
                         println!();
                     }
@@ -337,16 +336,8 @@ async fn main() -> Result<()> {
                     dry_printed = true;
                     continue;
                 }
-                let started = Instant::now();
-                let response = send(
-                    &target.base_url,
-                    &request,
-                    target.api_key.as_deref(),
-                    target.timeout,
-                )
-                .await?;
-                let elapsed = started.elapsed();
-                let answers = extract_answers(&response);
+                let run = run_preset(&target, &state, &preset, &vars).await?;
+                let elapsed = run.elapsed;
                 // Warnings carry the profile name in comparison mode; a
                 // single profile keeps the plain message.
                 let prefix = if comparing {
@@ -355,7 +346,7 @@ async fn main() -> Result<()> {
                     String::new()
                 };
                 if let Some(min) = target.min_confidence {
-                    for (id, conf) in &below_threshold(&answers, min) {
+                    for (id, conf) in &run.below {
                         any_below = true;
                         match conf {
                             Some(c) => eprintln!(
@@ -367,7 +358,7 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-                results.push((label, target.model.clone(), answers, elapsed));
+                results.push((label, target.model.clone(), run.answers, elapsed));
             }
             if dry_run {
                 // The requests were printed above; nothing was sent.
@@ -423,26 +414,15 @@ async fn main() -> Result<()> {
             // already obtained are still printed before the error.
             let mut failure: Option<(usize, anyhow::Error)> = None;
             for (i, state) in states.iter().enumerate() {
-                let request = build_request(&target.model, state, &preset, &vars)?;
-                let started = Instant::now();
-                let response = match send(
-                    &target.base_url,
-                    &request,
-                    target.api_key.as_deref(),
-                    target.timeout,
-                )
-                .await
-                {
-                    Ok(response) => response,
+                let run = match run_preset(&target, state, &preset, &vars).await {
+                    Ok(run) => run,
                     Err(err) => {
                         failure = Some((i + 1, err));
                         break;
                     }
                 };
-                let elapsed = started.elapsed();
-                let answers = extract_answers(&response);
                 if let Some(min) = target.min_confidence {
-                    for (id, conf) in &below_threshold(&answers, min) {
+                    for (id, conf) in &run.below {
                         any_below = true;
                         match conf {
                             Some(c) => eprintln!(
@@ -456,7 +436,7 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-                results.push((state.clone(), answers, elapsed));
+                results.push((state.clone(), run.answers, run.elapsed));
             }
             if let Some((index, err)) = failure {
                 if results.is_empty() {
@@ -519,19 +499,11 @@ async fn main() -> Result<()> {
             let vars = parse_vars(&vars)?;
             let mut results = Vec::new();
             for case in &cases {
-                let request = build_request(&target.model, &case.input, &preset, &vars)?;
-                let response = send(
-                    &target.base_url,
-                    &request,
-                    target.api_key.as_deref(),
-                    target.timeout,
-                )
-                .await?;
-                let answers = extract_answers(&response);
+                let run = run_preset(&target, &case.input, &preset, &vars).await?;
                 results.push(EvalResult {
                     input: case.input.clone(),
                     expected: case.expected.clone(),
-                    answers,
+                    answers: run.answers,
                 });
             }
             println!("{}", render_eval_report(&results, &preset, json, colors));
