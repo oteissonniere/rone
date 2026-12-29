@@ -61,8 +61,8 @@ use rone::config::{
 };
 use rone::{
     below_threshold, build_request, extract_answers, find_preset, level_label, list_presets,
-    load_preset_file, load_preset_with_source, parse_preset, preset_dirs, read_state,
-    score_levels, validate, validate_preset_name,
+    load_preset_file, load_preset_with_source, parse_preset, preset_dirs, read_state, score_levels,
+    validate, validate_preset_name,
 };
 
 /// What the console currently shows: the active config and preset names.
@@ -1676,8 +1676,13 @@ async fn api_test(
     }
 
     let started = Instant::now();
-    let response = match send(&target.base_url, &request, target.api_key.as_deref(), target.timeout)
-        .await
+    let response = match send(
+        &target.base_url,
+        &request,
+        target.api_key.as_deref(),
+        target.timeout,
+    )
+    .await
     {
         Ok(response) => response,
         Err(err) => return error_response(StatusCode::BAD_GATEWAY, &format!("{err:#}")),
