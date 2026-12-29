@@ -67,7 +67,9 @@ parle à un endpoint `/v1/systemone` compatible (LM Studio, mock local…).
 - Documentation rustdoc (`///`, `//!`) sur tout élément public : c'est le
   contrat lu par les utilisateurs de la lib.
 - Sortie colorée : jamais sur non-TTY ; honorer `NO_COLOR` (module color).
-- Codes retour : `2` = erreur d'usage, `3` = min_confidence non atteint.
+- Codes retour : `2` = erreur d'usage, `3` = min_confidence non atteint,
+  `4` = au moins une entrée de batch/eval a échoué (avec `--continue-on-error`,
+  le `4` prime sur le `3` : un échec passe avant la confiance basse).
 - Pas de nouvelle dépendance non justifiée ; `axum 0.8` et `reqwest/rustls`
   sont déjà là (pas d'OpenSSL).
 - Ne PAS committer secrets ni fichiers locaux (`rone.toml`, `specs/` ignorés).

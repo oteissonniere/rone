@@ -406,13 +406,23 @@ live endpoint):
   it; in comparison mode one block is printed per profile.
 - **Batch mode**: `rone batch` runs the same preset over many inputs (one
   state per line, from `--file` or stdin); `--json` emits an array of
-  `{"input", "answers"}` objects for scripts. If a request fails mid-run, the
-  answers already obtained are still printed before the error.
+  `{"input", "answers"}` objects for scripts. Fault tolerance is tunable:
+  `--concurrency N` runs up to N requests at once (default 1, sequential),
+  `--retries N` re-attempts retryable failures (connection errors, `429` and
+  `5xx`, honouring `Retry-After`; a client error such as `400` is never
+  retried), and `--continue-on-error` keeps going past a failed input and
+  reports it as an error block instead of stopping the run. By default the
+  first failure stops the run and the inputs behind it are not sent, but the
+  answers already obtained are still printed before the error. A failed input
+  makes the command exit with code `4` (it takes precedence over the `3` of a
+  low confidence).
 - **Eval mode**: `rone eval` runs a preset over a labeled dataset (a JSON
   array of `{"input", "expected"}` objects, from `--file` or stdin) and
   reports per-question accuracy plus the list of misses, so you can check
   how a preset/model pair behaves before relying on it; `--json` emits the
-  same report as a JSON object for scripts.
+  same report as a JSON object for scripts. `--concurrency N` runs the cases
+  in parallel and `--retries N` re-attempts retryable failures (the eval
+  stops at the first failure; a failed case exits with code `4`).
 - **Profiles**: a config file (`rone.toml`) defines named server/model
   profiles (`base_url`, `model`, `min_confidence`, `api_key`, `timeout`);
   pick one with `--profile` (or the `RONE_PROFILE` environment variable) or
@@ -520,6 +530,11 @@ rone ask --preset triage --text "I was billed twice" --dry-run
 # many inputs at once: one state per line, from a file or stdin
 rone batch --preset triage --file examples/tickets.txt
 cat examples/tickets.txt | rone batch --preset triage --json
+
+# run the inputs concurrently, retry retryable failures, and keep going past
+# a failed input (exit code 4 when at least one input failed)
+rone batch --preset triage --file examples/tickets.txt \
+  --concurrency 8 --retries 3 --continue-on-error
 
 # evaluate a preset over a labeled dataset (a JSON array of {"input", "expected"})
 rone eval --preset triage --file examples/evals/triage.json
