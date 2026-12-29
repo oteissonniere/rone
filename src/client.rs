@@ -167,7 +167,6 @@ pub(crate) async fn run_preset(
 }
 
 /// How a batch run is paced.
-#[allow(dead_code)] // retire when the batch/eval façades construct this
 pub(crate) struct RunAllOpts {
     /// At most this many requests in flight at once; 1 means sequential.
     pub concurrency: usize,
@@ -180,7 +179,6 @@ pub(crate) struct RunAllOpts {
 
 /// The fate of one input of a batch run.
 #[derive(Debug)]
-#[allow(dead_code)] // retire when the batch/eval façades match this
 pub(crate) enum RunSlot {
     /// The request succeeded, after its retries if any.
     Done(RunOutcome),
@@ -195,11 +193,13 @@ pub(crate) enum RunSlot {
 /// Every request is built before the first send: the only build failure is
 /// an unknown `{{variable}}`, which does not depend on the input, so it
 /// surfaces once with its own message instead of being wrapped per input.
-/// At most `opts.concurrency` requests are in flight at once; when
-/// `opts.stop_on_error` is set, the first failure stops new requests from
-/// starting and later inputs come back [`RunSlot::NotSent`]. One slot per
-/// input is returned, in input order whatever the completion order.
-#[allow(dead_code)] // retire when the batch/eval façades call this
+/// At most `opts.concurrency` requests are in flight at once, and requests
+/// start in input order: permits are taken by the spawn loop, which walks the
+/// inputs in order, so even a concurrency of 1 processes them strictly one
+/// after another. When `opts.stop_on_error` is set, the first failure stops
+/// new requests from starting and later inputs come back [`RunSlot::NotSent`].
+/// One slot per input is returned, in input order whatever the completion
+/// order.
 pub(crate) async fn run_all(
     target: &Target,
     states: &[String],
@@ -217,20 +217,29 @@ pub(crate) async fn run_all(
     let target = Arc::new(target.clone());
     let retries = opts.retries;
     let stop_on_error = opts.stop_on_error;
+    let mut slots: Vec<Option<RunSlot>> = Vec::with_capacity(states.len());
+    slots.resize_with(states.len(), Default::default);
     let mut set = tokio::task::JoinSet::new();
     for (index, request) in requests.into_iter().enumerate() {
-        let permit = semaphore.clone();
+        // Take the permit here in the spawn loop, so requests start in input
+        // order even when the runtime polls the tasks out of order. The loop
+        // blocks while all permits are in flight, which is the bound itself.
+        let permit = semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the semaphore is never closed");
+        // A failure may have landed while this input waited for a permit:
+        // never start a request after the abort.
+        if stop_on_error && aborted.load(Ordering::Relaxed) {
+            drop(permit);
+            slots[index] = Some(RunSlot::NotSent);
+            continue;
+        }
         let aborted = aborted.clone();
         let target = target.clone();
         set.spawn(async move {
-            // Hold a permit before checking the abort flag: a task waiting
-            // for a permit never starts a request after the abort.
-            let Ok(_permit) = permit.acquire().await else {
-                return (index, RunSlot::NotSent);
-            };
-            if stop_on_error && aborted.load(Ordering::Relaxed) {
-                return (index, RunSlot::NotSent);
-            }
+            let _permit = permit;
             match run_request(&target, &request, retries).await {
                 Ok(run) => (index, RunSlot::Done(run)),
                 Err(err) => {
@@ -242,8 +251,6 @@ pub(crate) async fn run_all(
             }
         });
     }
-    let mut slots: Vec<Option<RunSlot>> = Vec::with_capacity(states.len());
-    slots.resize_with(states.len(), Default::default);
     while let Some(joined) = set.join_next().await {
         let (index, slot) = joined.context("a batch task panicked")?;
         slots[index] = Some(slot);
@@ -537,6 +544,34 @@ mod tests {
                 _ => panic!("input {index} should have succeeded"),
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_all_starts_requests_in_input_order_at_concurrency_one() {
+        // Multi-threaded on purpose: when tasks take their permit themselves
+        // they race for it, so only permits taken by the spawn loop — which
+        // walks the inputs in order — pin the arrival order here.
+        let endpoint = fake_endpoint(echo_state).await;
+        let target = target(&endpoint.base_url, None, None);
+        let states: Vec<String> = (0..20).map(|i| format!("input {i}")).collect();
+        run_all(
+            &target,
+            &states,
+            &preset(),
+            &Default::default(),
+            &RunAllOpts {
+                concurrency: 1,
+                retries: 0,
+                stop_on_error: false,
+            },
+        )
+        .await
+        .expect("the run succeeds");
+        let seen = endpoint.states.lock().expect("capture lock poisoned");
+        assert_eq!(
+            *seen, states,
+            "at concurrency 1 the requests must reach the endpoint in input order"
+        );
     }
 
     #[tokio::test]

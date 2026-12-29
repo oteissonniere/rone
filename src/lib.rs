@@ -827,6 +827,7 @@ pub fn render_models(models: &[ModelInfo], colors: ColorMode) -> String {
 /// the request latency, and an optional error when the input could not be
 /// answered. A failed entry carries `error` with empty `answers`, and its
 /// latency is ignored by the renderers.
+#[derive(Clone)]
 pub struct BatchEntry {
     /// The input text that was sent.
     pub input: String,

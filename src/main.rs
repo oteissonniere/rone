@@ -19,7 +19,7 @@ use rone::{
     render_presets, validate,
 };
 
-use crate::client::{get_json, request_url, run_preset};
+use crate::client::{RunAllOpts, RunSlot, get_json, request_url, run_all, run_preset};
 
 mod client;
 mod mcp;
@@ -138,6 +138,20 @@ enum Command {
         /// Variable injected into question instructions as `{{name}}` (repeatable)
         #[arg(long = "var", value_name = "NAME=VALUE")]
         vars: Vec<String>,
+
+        /// Run this many inputs concurrently (default 1; higher values speed up
+        /// large batches)
+        #[arg(long, value_name = "N", default_value_t = 1, value_parser = parse_concurrency)]
+        concurrency: usize,
+
+        /// Retry a failing input up to this many times (0 disables retries); only
+        /// connection errors, 429 and 5xx are retried
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        retries: u32,
+
+        /// Continue past the first failing input instead of stopping the batch
+        #[arg(long)]
+        continue_on_error: bool,
     },
     /// Evaluate a preset over a dataset of expected answers (a JSON array of
     /// {"input", "expected"} objects).
@@ -178,6 +192,15 @@ enum Command {
         /// Variable injected into question instructions as `{{name}}` (repeatable)
         #[arg(long = "var", value_name = "NAME=VALUE")]
         vars: Vec<String>,
+
+        /// Run this many cases concurrently (default 1)
+        #[arg(long, value_name = "N", default_value_t = 1, value_parser = parse_concurrency)]
+        concurrency: usize,
+
+        /// Retry a failing case up to this many times (0 disables retries); only
+        /// connection errors, 429 and 5xx are retried
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        retries: u32,
     },
     /// List the presets available in the presets/ directory.
     ListPresets,
@@ -244,6 +267,18 @@ fn parse_confidence(value: &str) -> Result<f64, String> {
         .map_err(|_| format!("'{value}' is not a number"))?;
     if !(0.0..=1.0).contains(&v) {
         return Err(format!("'{value}' must be between 0 and 1"));
+    }
+    Ok(v)
+}
+
+/// Parse a concurrency count of at least 1 (clap value parser); a zero or
+/// negative value is a usage error, which clap reports with exit code 2.
+fn parse_concurrency(value: &str) -> Result<usize, String> {
+    let v: usize = value
+        .parse()
+        .map_err(|_| format!("'{value}' is not a number"))?;
+    if v < 1 {
+        return Err(format!("'{value}' must be at least 1"));
     }
     Ok(v)
 }
@@ -391,6 +426,9 @@ async fn main() -> Result<()> {
             api_key,
             timeout,
             vars,
+            concurrency,
+            retries,
+            continue_on_error,
         } => {
             // The RONE_PROFILE environment variable is a fallback for
             // --profile: an explicit flag always wins.
@@ -408,56 +446,111 @@ async fn main() -> Result<()> {
             validate(&preset)?;
             let states = read_states(&file)?;
             let vars = parse_vars(&vars)?;
-            let mut results: Vec<BatchEntry> = Vec::new();
-            let mut any_below = false;
             let total_started = Instant::now();
-            // A request that fails mid-batch stops the run, but the answers
-            // already obtained are still printed before the error.
-            let mut failure: Option<(usize, anyhow::Error)> = None;
-            for (i, state) in states.iter().enumerate() {
-                let run = match run_preset(&target, state, &preset, &vars).await {
-                    Ok(run) => run,
-                    Err(err) => {
-                        failure = Some((i + 1, err));
-                        break;
-                    }
-                };
-                if let Some(min) = target.min_confidence {
-                    for (id, conf) in &run.below {
-                        any_below = true;
-                        match conf {
-                            Some(c) => eprintln!(
-                                "warning: input #{}: answer '{id}': confidence {c:.2} is below threshold {min:.2}",
-                                i + 1
-                            ),
-                            None => eprintln!(
-                                "warning: input #{}: answer '{id}': no confidence reported, threshold is {min:.2}",
-                                i + 1
-                            ),
+            // Without --continue-on-error the first failure stops the run:
+            // later inputs are never sent.
+            let slots = run_all(
+                &target,
+                &states,
+                &preset,
+                &vars,
+                &RunAllOpts {
+                    concurrency,
+                    retries,
+                    stop_on_error: !continue_on_error,
+                },
+            )
+            .await?;
+
+            // Walk the slots in input order whatever the completion order:
+            // tally the outcomes, emit the confidence warnings, and build one
+            // renderable entry per input.
+            let mut entries: Vec<BatchEntry> = Vec::with_capacity(slots.len());
+            let mut any_below = false;
+            let mut first_failure: Option<(usize, anyhow::Error)> = None;
+            let mut done_count = 0usize;
+            let mut not_sent_count = 0usize;
+            for (i, slot) in slots.into_iter().enumerate() {
+                match slot {
+                    RunSlot::Done(run) => {
+                        done_count += 1;
+                        if let Some(min) = target.min_confidence {
+                            for (id, conf) in &run.below {
+                                any_below = true;
+                                match conf {
+                                    Some(c) => eprintln!(
+                                        "warning: input #{}: answer '{id}': confidence {c:.2} is below threshold {min:.2}",
+                                        i + 1
+                                    ),
+                                    None => eprintln!(
+                                        "warning: input #{}: answer '{id}': no confidence reported, threshold is {min:.2}",
+                                        i + 1
+                                    ),
+                                };
+                            }
                         }
+                        entries.push(BatchEntry {
+                            input: states[i].clone(),
+                            answers: run.answers,
+                            elapsed: run.elapsed,
+                            error: None,
+                        });
+                    }
+                    RunSlot::Failed(err) => {
+                        let message = format!("{err:#}");
+                        if first_failure.is_none() {
+                            first_failure = Some((i + 1, err));
+                        }
+                        entries.push(BatchEntry {
+                            input: states[i].clone(),
+                            answers: BTreeMap::new(),
+                            elapsed: Duration::ZERO,
+                            error: Some(message),
+                        });
+                    }
+                    RunSlot::NotSent => {
+                        not_sent_count += 1;
+                        entries.push(BatchEntry {
+                            input: states[i].clone(),
+                            answers: BTreeMap::new(),
+                            elapsed: Duration::ZERO,
+                            error: Some(
+                                "not sent: an earlier input failed and the batch stopped"
+                                    .to_string(),
+                            ),
+                        });
                     }
                 }
-                results.push(BatchEntry {
-                    input: state.clone(),
-                    answers: run.answers,
-                    elapsed: run.elapsed,
-                    error: None,
-                });
             }
-            if let Some((index, err)) = failure {
-                if results.is_empty() {
-                    return Err(err.context(format!("input #{index} failed")));
+
+            if let Some((index, err)) = first_failure {
+                if !continue_on_error {
+                    // Show the answers obtained before the failure, then stop.
+                    let done: Vec<BatchEntry> = entries
+                        .iter()
+                        .filter(|entry| entry.error.is_none())
+                        .cloned()
+                        .collect();
+                    if done.is_empty() {
+                        return Err(err.context(format!("input #{index} failed")));
+                    }
+                    println!("{}", render_batch(&done, &preset, json, colors));
+                    return Err(err.context(format!(
+                        "input #{index} failed: the {} result(s) above were obtained; \
+                         the remaining {} input(s) were not sent",
+                        done_count, not_sent_count
+                    )));
                 }
-                println!("{}", render_batch(&results, &preset, json, colors));
-                return Err(err.context(format!(
-                    "input #{index} failed: the {} result(s) above were obtained before it, \
-                     the remaining {} input(s) were not sent",
-                    results.len(),
-                    states.len() - index,
-                )));
+                // --continue-on-error: every input has an entry, the failures
+                // are shown as error blocks and reported through exit code 4.
+                println!("{}", render_batch(&entries, &preset, json, colors));
+                if !json {
+                    println!("total: {}", format_duration(total_started.elapsed()));
+                }
+                std::process::exit(4);
             }
-            println!("{}", render_batch(&results, &preset, json, colors));
-            // The total covers the whole batch, measured around the loop.
+            println!("{}", render_batch(&entries, &preset, json, colors));
+            // The total covers the whole batch, measured around the run.
             if !json {
                 println!("total: {}", format_duration(total_started.elapsed()));
             }
@@ -477,6 +570,8 @@ async fn main() -> Result<()> {
             api_key,
             timeout,
             vars,
+            concurrency,
+            retries,
         } => {
             // The RONE_PROFILE environment variable is a fallback for
             // --profile: an explicit flag always wins.
@@ -503,14 +598,39 @@ async fn main() -> Result<()> {
                 }
             };
             let vars = parse_vars(&vars)?;
+            // Eval keeps aborting on the first failure, like a batch run
+            // without --continue-on-error: retries may still apply per case.
+            let inputs: Vec<String> = cases.iter().map(|case| case.input.clone()).collect();
+            let slots = run_all(
+                &target,
+                &inputs,
+                &preset,
+                &vars,
+                &RunAllOpts {
+                    concurrency,
+                    retries,
+                    stop_on_error: true,
+                },
+            )
+            .await?;
             let mut results = Vec::new();
-            for case in &cases {
-                let run = run_preset(&target, &case.input, &preset, &vars).await?;
-                results.push(EvalResult {
-                    input: case.input.clone(),
-                    expected: case.expected.clone(),
-                    answers: run.answers,
-                });
+            for (i, slot) in slots.into_iter().enumerate() {
+                match slot {
+                    RunSlot::Done(run) => results.push(EvalResult {
+                        input: cases[i].input.clone(),
+                        expected: cases[i].expected.clone(),
+                        answers: run.answers,
+                    }),
+                    RunSlot::Failed(err) => {
+                        return Err(err.context(format!("case #{} failed", i + 1)));
+                    }
+                    // Unreachable with stop_on_error: an unsent case always
+                    // follows a failed one, which has already returned. Kept
+                    // defensive so the match stays honest if that changes.
+                    RunSlot::NotSent => {
+                        bail!("case #{} was not sent: an earlier case failed", i + 1);
+                    }
+                }
             }
             println!("{}", render_eval_report(&results, &preset, json, colors));
         }
