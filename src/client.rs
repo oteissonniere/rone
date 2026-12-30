@@ -10,6 +10,7 @@
 //! `reqwest::Client` is built once so its connection pool is shared.
 
 use std::collections::BTreeMap;
+use std::error::Error as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -68,10 +69,94 @@ fn retryable_status(status: reqwest::StatusCode) -> bool {
     status.as_u16() == 429 || status.is_server_error()
 }
 
+/// The batch's stop signal for one run: a flag saying an earlier input has
+/// failed, plus a notifier so a request waiting out a retry delay can be
+/// cut short instead of sleeping through the whole delay.
+pub(crate) struct BatchSignal {
+    stopped: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl BatchSignal {
+    fn new() -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Whether a failure has landed and the run is stopping.
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    /// Raise the flag and wake anything waiting on it. Returns whether this
+    /// call is the first, so only the first failure triggers the wake-up.
+    fn trigger(&self) -> bool {
+        let was = self.stopped.swap(true, Ordering::AcqRel);
+        self.notify.notify_waiters();
+        !was
+    }
+
+    /// Wait up to `delay`, returning true as soon as the run stops instead
+    /// of sleeping the whole delay.
+    async fn wait(&self, delay: Duration) -> bool {
+        // Register the waiter before checking the flag: a failure landing in
+        // between would still wake us instead of being missed.
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.stopped() {
+            return true;
+        }
+        tokio::select! {
+            _ = &mut notified => true,
+            _ = tokio::time::sleep(delay) => self.stopped(),
+        }
+    }
+}
+
 /// Whether the batch has asked a request that is still retrying to stop,
 /// because an earlier input has already failed.
-fn stopped(abort: Option<&AtomicBool>) -> bool {
-    abort.is_some_and(|flag| flag.load(Ordering::Relaxed))
+fn stopped(abort: Option<&BatchSignal>) -> bool {
+    abort.is_some_and(|signal| signal.stopped())
+}
+
+/// Wait out a retry delay. Returns true when the delay elapsed without the
+/// batch stopping, so the retry goes ahead; false when the run stopped
+/// mid-wait and the retry must be dropped.
+async fn await_retry(abort: Option<&BatchSignal>, delay: Duration) -> bool {
+    match abort {
+        Some(signal) => !signal.wait(delay).await,
+        None => {
+            tokio::time::sleep(delay).await;
+            true
+        }
+    }
+}
+
+/// Whether a send failure is worth retrying: a connection that could not be
+/// established, or a connection the server cut before the answer was
+/// complete — both are transient endpoint problems. A timeout or a
+/// malformed URL is the caller's problem, and retrying it would only burn
+/// the retries.
+fn retryable_send_error(err: &reqwest::Error) -> bool {
+    if err.is_connect() {
+        return true;
+    }
+    // A mid-response cut surfaces as a plain request error; walk the source
+    // chain to find it.
+    let mut source = err.source();
+    while let Some(cause) = source {
+        if cause
+            .to_string()
+            .contains("connection closed before message completed")
+        {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
 }
 
 /// The result of running one preset on one input.
@@ -95,17 +180,19 @@ pub(crate) struct RunOutcome {
 /// request instead of building it twice.
 ///
 /// `retries` is how many extra attempts a retryable failure gets: a
-/// connection error, a 429 or a 5xx is waited out ([`retry_delay`], or the
-/// server's `Retry-After` when it sends one, capped) and attempted again.
-/// Anything else — a timeout, a malformed URL, another client error, or the
-/// retries running out — fails the request outright. `abort` lets a batch stop
-/// a request that is still retrying once an earlier input has failed. The
+/// connection error, a connection the server cut before the answer was
+/// complete, a 429 or a 5xx is waited out ([`retry_delay`], or the server's
+/// `Retry-After` when it sends one, capped) and attempted again. Anything
+/// else — a timeout, a malformed URL, another client error, or the retries
+/// running out — fails the request outright. `abort` lets a batch cut a
+/// request short once an earlier input has failed: a retry wait is
+/// interrupted and the attempt dropped instead of sleeping through it. The
 /// elapsed time includes the retry waits.
 pub(crate) async fn run_request(
     target: &Target,
     request: &Value,
     retries: u32,
-    abort: Option<&AtomicBool>,
+    abort: Option<&BatchSignal>,
 ) -> Result<RunOutcome> {
     let client = http()?;
     let url = request_url(&target.base_url);
@@ -125,12 +212,16 @@ pub(crate) async fn run_request(
         let resp = match req.send().await {
             Ok(resp) => resp,
             Err(err) => {
-                // Only a connection error is retried, like a 5xx: the
-                // endpoint may be briefly unreachable. A timeout or a
-                // malformed URL is the caller's problem, and retrying it
-                // would only burn the retries.
-                if attempt < retries && err.is_connect() && !stopped(abort) {
-                    tokio::time::sleep(retry_delay(attempt)).await;
+                // Connection problems are retried, like a 5xx: the endpoint
+                // may be briefly unreachable or cut the connection before
+                // the answer is complete. A timeout or a malformed URL is
+                // the caller's problem, and retrying it would only burn the
+                // retries.
+                if attempt < retries
+                    && retryable_send_error(&err)
+                    && !stopped(abort)
+                    && await_retry(abort, retry_delay(attempt)).await
+                {
                     attempt += 1;
                     continue;
                 }
@@ -151,9 +242,13 @@ pub(crate) async fn run_request(
             let delay = retry_after
                 .map(|seconds| Duration::from_secs(seconds).min(RETRY_AFTER_MAX))
                 .unwrap_or_else(|| retry_delay(attempt));
-            tokio::time::sleep(delay).await;
-            attempt += 1;
-            continue;
+            // The wait is cut short when the batch stops; an interrupted
+            // retry falls through to the parse below, which fails the input
+            // exactly like running the retries out would.
+            if await_retry(abort, delay).await {
+                attempt += 1;
+                continue;
+            }
         }
         let body = match resp.text().await {
             Ok(body) => body,
@@ -214,6 +309,19 @@ pub(crate) enum RunSlot {
     NotSent,
 }
 
+/// What a whole batch run produced: one slot per input, and which input's
+/// failure stopped the run when it stops on error.
+#[derive(Debug)]
+pub(crate) struct BatchRun {
+    /// One slot per input, in input order.
+    pub slots: Vec<RunSlot>,
+    /// The input number (0-based) of the failure that stopped the run — the
+    /// first failure in time, not necessarily the lowest-numbered one, since
+    /// failures land out of order. Set only in stop mode when something
+    /// failed. The error itself stays in that input's slot.
+    pub cause: Option<usize>,
+}
+
 /// Run many inputs through one preset with bounded concurrency.
 ///
 /// Every request is built before the first send: the only build failure is
@@ -222,17 +330,18 @@ pub(crate) enum RunSlot {
 /// At most `opts.concurrency` requests are in flight at once, and requests
 /// start in input order: permits are taken by the spawn loop, which walks the
 /// inputs in order, so even a concurrency of 1 processes them strictly one
-/// after another. When `opts.stop_on_error` is set, the first failure stops
-/// new requests from starting and later inputs come back [`RunSlot::NotSent`].
-/// One slot per input is returned, in input order whatever the completion
-/// order.
+/// after another. When `opts.stop_on_error` is set, the first failure in
+/// time stops new requests from starting, interrupts the retry waits of the
+/// requests still in flight, and is recorded as [`BatchRun::cause`]; later
+/// inputs come back [`RunSlot::NotSent`]. One slot per input is returned, in
+/// input order whatever the completion order.
 pub(crate) async fn run_all(
     target: &Target,
     states: &[String],
     preset: &Preset,
     vars: &BTreeMap<String, String>,
     opts: &RunAllOpts,
-) -> Result<Vec<RunSlot>> {
+) -> Result<BatchRun> {
     let requests: Vec<Value> = states
         .iter()
         .map(|state| build_request(&target.model, state, preset, vars))
@@ -243,7 +352,7 @@ pub(crate) async fn run_all(
     // per input is enough since each input is one request.
     let concurrency = opts.concurrency.clamp(1, states.len().max(1));
     let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
-    let aborted = Arc::new(AtomicBool::new(false));
+    let signal = Arc::new(BatchSignal::new());
     let target = Arc::new(target.clone());
     let retries = opts.retries;
     let stop_on_error = opts.stop_on_error;
@@ -261,43 +370,55 @@ pub(crate) async fn run_all(
             .expect("the semaphore is never closed");
         // A failure may have landed while this input waited for a permit:
         // never start a request after the abort.
-        if stop_on_error && aborted.load(Ordering::Relaxed) {
+        if stop_on_error && signal.stopped() {
             drop(permit);
             slots[index] = Some(RunSlot::NotSent);
             continue;
         }
-        let aborted = aborted.clone();
+        let signal = signal.clone();
         let target = target.clone();
         set.spawn(async move {
             let _permit = permit;
-            match run_request(&target, &request, retries, Some(&*aborted)).await {
+            match run_request(&target, &request, retries, Some(&*signal)).await {
                 Ok(run) => (index, RunSlot::Done(run)),
                 Err(err) => {
+                    // Stop the run: the flag also interrupts the retry waits
+                    // of the requests still in flight. The join loop below
+                    // picks the cause out in completion order.
                     if stop_on_error {
-                        aborted.store(true, Ordering::Relaxed);
+                        signal.trigger();
                     }
                     (index, RunSlot::Failed(err))
                 }
             }
         });
     }
+    // join_next hands back completed tasks in completion order, so the first
+    // failure seen is the first in time — the one that stopped the run.
+    let mut cause: Option<usize> = None;
     while let Some(joined) = set.join_next().await {
         let (index, slot) = joined.context("a batch task panicked")?;
+        if stop_on_error && cause.is_none() && matches!(slot, RunSlot::Failed(_)) {
+            cause = Some(index);
+        }
         slots[index] = Some(slot);
     }
-    Ok(slots
-        .into_iter()
-        .map(|slot| slot.expect("every input got a slot"))
-        .collect())
+    Ok(BatchRun {
+        slots: slots
+            .into_iter()
+            .map(|slot| slot.expect("every input got a slot"))
+            .collect(),
+        cause,
+    })
 }
 
 /// What a batch run produced, ready to render and to drive the exit code.
 ///
-/// Built by [`collect_batch`] from the slots [`run_all`] returns, so the CLI
-/// and the MCP server tally the outcomes identically: the same counts, the
-/// same warnings, the same first failure. The entries keep their original
-/// 1-based number in [`BatchEntry::index`], so a partial render still labels
-/// each input as it was sent.
+/// Built by [`collect_batch`] from what [`run_all`] returns, so the CLI and
+/// the MCP server tally the outcomes identically: the same counts, the same
+/// warnings, the same first failure. The entries keep their original 1-based
+/// number in [`BatchEntry::index`], so a partial render still labels each
+/// input as it was sent.
 pub(crate) struct BatchReport {
     /// One entry per input, in input order, each carrying its original number.
     pub entries: Vec<BatchEntry>,
@@ -310,24 +431,30 @@ pub(crate) struct BatchReport {
     pub failed: usize,
     /// How many inputs were never sent (the run stopped early).
     pub not_sent: usize,
-    /// The first failure by input number, with its error, if any. A stop-mode
-    /// run reports it and exits; a continue run shows the error blocks.
+    /// The failure the run reports and exits on, with its error, if any. In
+    /// a stop-mode run this is the failure that stopped the run — the first
+    /// in time, which need not be the lowest-numbered failed input. In a
+    /// continue run, the first failed input by number.
     pub first_failure: Option<(usize, anyhow::Error)>,
 }
 
-/// Tally the slots a batch run produced into a report the façades render.
+/// Tally what a batch run produced into a report the façades render.
 ///
 /// Each slot becomes one [`BatchEntry`] tagged with its input number. Done
 /// slots contribute their answers and, when a threshold is set, one warning
 /// per answer below it; failed slots carry the error message and feed
 /// [`BatchReport::first_failure`]; not-sent slots record why they were never
-/// tried. The counts always add up to the number of inputs, so a façade can
-/// report every outcome instead of hiding some.
+/// tried. In stop mode the reported failure is [`BatchRun::cause`] — the one
+/// that stopped the run, whichever input number it carries — so the façades
+/// blame the right input instead of the lowest-numbered failure. The counts
+/// always add up to the number of inputs, so a façade can report every
+/// outcome instead of hiding some.
 pub(crate) fn collect_batch(
-    slots: Vec<RunSlot>,
+    run: BatchRun,
     states: &[String],
     min_confidence: Option<f64>,
 ) -> BatchReport {
+    let BatchRun { slots, cause } = run;
     let mut entries: Vec<BatchEntry> = Vec::with_capacity(slots.len());
     let mut warnings: Vec<String> = Vec::new();
     let mut done = 0usize;
@@ -362,7 +489,9 @@ pub(crate) fn collect_batch(
             RunSlot::Failed(err) => {
                 failed += 1;
                 let message = format!("{err:#}");
-                if first_failure.is_none() {
+                // Stop mode: the cause (first in time) is the reported
+                // failure. Continue mode: the first failed input by number.
+                if cause == Some(i) || (cause.is_none() && first_failure.is_none()) {
                     first_failure = Some((number, err));
                 }
                 entries.push(BatchEntry {
@@ -423,35 +552,41 @@ pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use axum::Json;
     use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
     use axum::routing::post;
     use serde_json::{Value, json};
+    use tokio::io::AsyncReadExt;
 
     use rone::config::Target;
-    use rone::{Preset, QuestionDef, QuestionType};
+    use rone::{Preset, QuestionDef, QuestionType, build_request};
 
     use super::{
-        BatchReport, RunAllOpts, RunOutcome, RunSlot, collect_batch, http, request_url, run_all,
-        run_preset,
+        BatchReport, BatchRun, RunAllOpts, RunOutcome, RunSlot, collect_batch, http, request_url,
+        run_all, run_preset, run_request,
     };
 
     /// A fake `/v1/systemone` endpoint on a random port. Every request is
     /// recorded — its headers and its `state` — and answered through
     /// `reply`: the state, and how many requests carrying that state have
     /// arrived so far (1 for the first), so a test can fail the first
-    /// attempts and then succeed.
+    /// attempts and then succeed. `reply` also returns the response headers
+    /// to set (name, value pairs), so a test can send `Retry-After` and the
+    /// like.
     struct FakeEndpoint {
         base_url: String,
         headers: Arc<Mutex<Vec<HeaderMap>>>,
         states: Arc<Mutex<Vec<String>>>,
     }
 
-    async fn fake_endpoint<F>(reply: F) -> FakeEndpoint
+    async fn fake_endpoint_with_headers<F>(reply: F) -> FakeEndpoint
     where
-        F: Fn(&str, usize) -> (u16, Value) + Clone + Send + Sync + 'static,
+        F: Fn(&str, usize) -> (u16, Vec<(String, String)>, Value) + Clone + Send + Sync + 'static,
     {
         let headers: Arc<Mutex<Vec<HeaderMap>>> = Arc::new(Mutex::new(Vec::new()));
         let states: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -488,11 +623,18 @@ mod tests {
                             *count += 1;
                             *count
                         };
-                        let (status, body) = reply(&state, attempt);
-                        (
-                            StatusCode::from_u16(status).expect("valid status"),
-                            Json(body),
-                        )
+                        let (status, extra_headers, body) = reply(&state, attempt);
+                        let mut response = Json(body).into_response();
+                        *response.status_mut() =
+                            StatusCode::from_u16(status).expect("valid status");
+                        for (name, value) in extra_headers {
+                            let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                                .expect("valid header name");
+                            let value = reqwest::header::HeaderValue::from_str(&value)
+                                .expect("valid header value");
+                            response.headers_mut().insert(name, value);
+                        }
+                        response
                     }
                 }),
             )
@@ -513,6 +655,18 @@ mod tests {
             headers,
             states,
         }
+    }
+
+    /// A fake endpoint whose replies carry no extra headers.
+    async fn fake_endpoint<F>(reply: F) -> FakeEndpoint
+    where
+        F: Fn(&str, usize) -> (u16, Value) + Clone + Send + Sync + 'static,
+    {
+        fake_endpoint_with_headers(move |state, attempt| {
+            let (status, body) = reply(state, attempt);
+            (status, Vec::new(), body)
+        })
+        .await
     }
 
     /// A reply that always succeeds, echoing the state as the answer choice
@@ -651,7 +805,7 @@ mod tests {
         let endpoint = fake_endpoint(echo_state).await;
         let target = target(&endpoint.base_url, None, None);
         let states: Vec<String> = (0..6).map(|i| format!("input {i}")).collect();
-        let slots = run_all(
+        let BatchRun { slots, .. } = run_all(
             &target,
             &states,
             &preset(),
@@ -718,7 +872,7 @@ mod tests {
         let endpoint = fake_endpoint(fail_boom).await;
         let target = target(&endpoint.base_url, None, None);
         let states: Vec<String> = ["a", "boom", "c", "d"].map(str::to_string).into();
-        let slots = run_all(
+        let BatchRun { slots, .. } = run_all(
             &target,
             &states,
             &preset(),
@@ -754,7 +908,7 @@ mod tests {
         let endpoint = fake_endpoint(fail_boom).await;
         let target = target(&endpoint.base_url, None, None);
         let states: Vec<String> = ["a", "boom", "c"].map(str::to_string).into();
-        let slots = run_all(
+        let BatchRun { slots, .. } = run_all(
             &target,
             &states,
             &preset(),
@@ -791,7 +945,7 @@ mod tests {
         .await;
         let target = target(&endpoint.base_url, None, None);
         let states = vec!["flaky".to_string()];
-        let slots = run_all(
+        let BatchRun { slots, .. } = run_all(
             &target,
             &states,
             &preset(),
@@ -818,7 +972,7 @@ mod tests {
         let endpoint = fake_endpoint(|_, _| (500, json!({ "error": "always" }))).await;
         let target = target(&endpoint.base_url, None, None);
         let states = vec!["doomed".to_string()];
-        let slots = run_all(
+        let BatchRun { slots, .. } = run_all(
             &target,
             &states,
             &preset(),
@@ -841,7 +995,7 @@ mod tests {
         let endpoint = fake_endpoint(|_, _| (400, json!({ "error": "bad input" }))).await;
         let target = target(&endpoint.base_url, None, None);
         let states = vec!["bad".to_string()];
-        let slots = run_all(
+        let BatchRun { slots, .. } = run_all(
             &target,
             &states,
             &preset(),
@@ -899,7 +1053,7 @@ mod tests {
         let endpoint = fake_endpoint(fail_boom).await;
         let target = target(&endpoint.base_url, None, None);
         let states: Vec<String> = ["a", "boom", "c", "d"].map(str::to_string).into();
-        let slots = run_all(
+        let run = run_all(
             &target,
             &states,
             &preset(),
@@ -912,7 +1066,7 @@ mod tests {
         )
         .await
         .expect("the run succeeds");
-        let report = collect_batch(slots, &states, None);
+        let report = collect_batch(run, &states, None);
         // The counts always add up to the number of inputs.
         assert_eq!(
             report.done + report.failed + report.not_sent,
@@ -936,7 +1090,7 @@ mod tests {
         let endpoint = fake_endpoint(echo_state).await;
         let target = target(&endpoint.base_url, None, None);
         let states: Vec<String> = ["a", "b", "c"].map(str::to_string).into();
-        let slots = run_all(
+        let BatchRun { slots, .. } = run_all(
             &target,
             &states,
             &preset(),
@@ -951,6 +1105,227 @@ mod tests {
         .expect("a huge concurrency is clamped, not a panic");
         assert_eq!(slots.len(), states.len());
         assert!(slots.iter().all(|slot| matches!(slot, RunSlot::Done(_))));
+    }
+
+    #[tokio::test]
+    async fn run_all_honours_the_retry_after_header() {
+        // "limited" answers 429 twice with a Retry-After: 1 header before
+        // succeeding: the header's one-second waits replace the 500 ms
+        // backoff, so the run waits at least two seconds.
+        let endpoint = fake_endpoint_with_headers(|state, attempt| {
+            if state == "limited" && attempt < 3 {
+                (
+                    429,
+                    vec![("retry-after".to_string(), "1".to_string())],
+                    json!({ "error": "slow down" }),
+                )
+            } else {
+                (200, Vec::new(), json!({ "answers": {} }))
+            }
+        })
+        .await;
+        let target = target(&endpoint.base_url, None, None);
+        let states = vec!["limited".to_string()];
+        let BatchRun { slots, .. } = run_all(
+            &target,
+            &states,
+            &preset(),
+            &Default::default(),
+            &RunAllOpts {
+                concurrency: 1,
+                retries: 2,
+                stop_on_error: false,
+            },
+        )
+        .await
+        .expect("the run succeeds");
+        let elapsed = match &slots[0] {
+            RunSlot::Done(run) => run.elapsed,
+            _ => panic!("the input should have succeeded"),
+        };
+        assert!(
+            elapsed >= Duration::from_secs(2),
+            "the two Retry-After waits add up, got {elapsed:?}"
+        );
+        let seen = endpoint.states.lock().expect("capture lock poisoned");
+        assert_eq!(
+            seen.len(),
+            3,
+            "three attempts: the two 429s, then the success"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_all_drops_a_retry_wait_when_another_input_fails() {
+        // "bad" fails at once (a 400, never retried) while "slow" gets a 429
+        // with a five-second Retry-After: in stop mode the failure must cut
+        // the wait short instead of sleeping through it.
+        let endpoint = fake_endpoint_with_headers(|state, _attempt| {
+            if state == "bad" {
+                (400, Vec::new(), json!({ "error": "bad input" }))
+            } else {
+                (
+                    429,
+                    vec![("retry-after".to_string(), "5".to_string())],
+                    json!({ "error": "slow down" }),
+                )
+            }
+        })
+        .await;
+        let target = target(&endpoint.base_url, None, None);
+        let states: Vec<String> = ["bad", "slow"].map(str::to_string).into();
+        let started = Instant::now();
+        let run = run_all(
+            &target,
+            &states,
+            &preset(),
+            &Default::default(),
+            &RunAllOpts {
+                concurrency: 2,
+                retries: 3,
+                stop_on_error: true,
+            },
+        )
+        .await
+        .expect("the run succeeds");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "the five-second wait must be cut short, got {elapsed:?}"
+        );
+        assert!(matches!(run.slots[0], RunSlot::Failed(_)));
+        // The 400 is the cause that stopped the run, not the interrupted 429.
+        assert_eq!(run.cause, Some(0));
+        // "slow" was sent exactly once: its retry was dropped, not attempted.
+        let seen = endpoint.states.lock().expect("capture lock poisoned");
+        assert_eq!(
+            seen.iter().filter(|state| *state == "slow").count(),
+            1,
+            "slow was sent exactly once, got {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_all_reports_the_cause_that_stopped_the_run() {
+        // Input #1 fails at once (a 400, never retried) while the others burn
+        // their retries on 500s: the run must stop on the 400 and report it
+        // as the cause, whatever input number the 500s carry.
+        let endpoint = fake_endpoint(|state, _attempt| {
+            if state == "bad" {
+                (400, json!({ "error": "bad input" }))
+            } else {
+                (500, json!({ "error": "server error" }))
+            }
+        })
+        .await;
+        let target = target(&endpoint.base_url, None, None);
+        let states: Vec<String> = ["bad", "flaky", "doomed"].map(str::to_string).into();
+        let run = run_all(
+            &target,
+            &states,
+            &preset(),
+            &Default::default(),
+            &RunAllOpts {
+                concurrency: 3,
+                retries: 3,
+                stop_on_error: true,
+            },
+        )
+        .await
+        .expect("the run succeeds");
+        assert_eq!(run.cause, Some(0), "the 400 stopped the run, not the 500s");
+        let report = collect_batch(run, &states, None);
+        let (index, err) = report.first_failure.expect("a failure is reported");
+        assert_eq!(index, 1, "the cause is input #1, the 400");
+        assert!(
+            format!("{err:#}").contains("400"),
+            "the cause message mentions the 400, got {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_request_does_not_retry_a_timeout() {
+        // A server that accepts the connection and never answers: the request
+        // times out, and a timeout is never retried — one attempt, one
+        // connection, and the failure comes back fast.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the silent server");
+        let addr = listener.local_addr().expect("local address");
+        let accepted: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        tokio::spawn(async move {
+            // Hold every connection open without ever answering, counting them.
+            let mut held: Vec<tokio::net::TcpStream> = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::Relaxed);
+                held.push(stream);
+            }
+            drop(held);
+        });
+        let mut target = target(&format!("http://{addr}"), None, None);
+        target.timeout = Some(1);
+        let request = build_request(&target.model, "state", &preset(), &Default::default())
+            .expect("the request builds");
+        let started = Instant::now();
+        let error = run_request(&target, &request, 3, None)
+            .await
+            .expect_err("the timeout must fail the request");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a timeout is not retried, got {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            accepted.load(Ordering::Relaxed),
+            1,
+            "only one connection is made"
+        );
+        assert!(
+            format!("{error:#}").contains("failed to reach"),
+            "got {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_request_retries_a_connection_closed_mid_response() {
+        // The server accepts, then drops the connection before answering: a
+        // mid-response cut is a transient failure, so it gets the retry.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the cutting server");
+        let addr = listener.local_addr().expect("local address");
+        let accepted: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                match listener.accept().await {
+                    Ok((mut stream, _)) => {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        // Read the request, then drop the stream unanswered.
+                        let mut buffer = [0u8; 4096];
+                        let _ = stream.read(&mut buffer).await;
+                        drop(stream);
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let target = target(&format!("http://{addr}"), None, None);
+        let request = build_request(&target.model, "state", &preset(), &Default::default())
+            .expect("the request builds");
+        let error = run_request(&target, &request, 1, None)
+            .await
+            .expect_err("the cut fails the request once the retry is used");
+        assert_eq!(
+            accepted.load(Ordering::Relaxed),
+            2,
+            "the cut is retried: two connections"
+        );
+        assert!(
+            format!("{error:#}").contains("failed to reach"),
+            "got {error:#}"
+        );
     }
 
     #[test]
@@ -974,7 +1349,7 @@ mod tests {
             failed,
             not_sent,
             first_failure,
-        } = collect_batch(slots, &states, Some(0.8));
+        } = collect_batch(BatchRun { slots, cause: None }, &states, Some(0.8));
         assert_eq!(done, 1);
         assert_eq!(failed, 1);
         assert_eq!(not_sent, 1);
