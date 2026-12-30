@@ -419,11 +419,19 @@ live endpoint):
   confidence).
 - **Eval mode**: `rone eval` runs a preset over a labeled dataset (a JSON
   array of `{"input", "expected"}` objects, from `--file` or stdin) and
-  reports per-question accuracy plus the list of misses, so you can check
-  how a preset/model pair behaves before relying on it; `--json` emits the
-  same report as a JSON object for scripts. `--concurrency N` runs the cases
-  in parallel and `--retries N` re-attempts retryable failures (the eval
-  stops at the first failure, and a failed case exits with code `1`).
+  reports per-question accuracy, the confusion matrix of `choice` questions,
+  the mean distance for `score` questions, and accuracy per confidence bucket
+  (calibration, so you can pick `min_confidence` from numbers), plus the list
+  of misses, so you can check how a preset/model pair behaves before relying
+  on it; `--json` emits the same report as a JSON object for scripts.
+  `--concurrency N` runs the cases in parallel and `--retries N` re-attempts
+  retryable failures (the eval stops at the first failure, and a failed case
+  exits with code `1`). `--profile a,b` compares profiles on the same
+  dataset: one report block per profile, then a `summary:` line with each
+  profile's accuracy; JSON mode emits an array of `{profile, model, report}`
+  objects. `--min-accuracy RATIO` exits with code `5` when a profile's
+  accuracy falls below the ratio (the report is printed first), so CI can
+  fail when a preset or a model regresses.
 - **Profiles**: a config file (`rone.toml`) defines named server/model
   profiles (`base_url`, `model`, `min_confidence`, `api_key`, `timeout`);
   pick one with `--profile` (or the `RONE_PROFILE` environment variable) or
@@ -433,8 +441,8 @@ live endpoint):
   (`--profile a,b`) sends the same preset to each listed profile and renders
   their answers side by side, one labeled block per profile; JSON mode emits
   an array of `{profile, model, answers}` objects. Comparison is an `ask`
-  feature: the other commands take a single profile and say so when given a
-  list.
+  and `eval` feature: the other commands take a single profile and say so
+  when given a list.
 - **MCP server mode**: `rone mcp` serves the presets as MCP tools over stdio
   (`list_presets`, `list_profiles`, `ask`, `batch`), so AI agents can call
   them; tool calls accept the same profiles as the CLI commands (via a
@@ -540,6 +548,11 @@ rone batch --preset triage --file examples/tickets.txt \
 # evaluate a preset over a labeled dataset (a JSON array of {"input", "expected"})
 rone eval --preset triage --file examples/evals/triage.json
 rone eval --preset triage --file examples/evals/triage.json --json
+
+# compare profiles on the same dataset (one report block per profile, then a
+# summary), failing with exit code 5 when an accuracy falls below the ratio
+rone eval --preset triage --file examples/evals/triage.json \
+    --profile local,production --min-accuracy 0.6
 
 # upgrade rone itself: re-runs the installer script when installed with it,
 # prints `brew upgrade rone` for a Homebrew install
