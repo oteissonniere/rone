@@ -1207,9 +1207,11 @@ mod tests {
 
     #[tokio::test]
     async fn run_all_reports_the_cause_that_stopped_the_run() {
-        // Input #1 fails at once (a 400, never retried) while the others burn
-        // their retries on 500s: the run must stop on the 400 and report it
-        // as the cause, whatever input number the 500s carry.
+        // Input #2 fails at once (a 400, never retried) while inputs #1 and
+        // #3 burn their retries on 500s: the run must stop on the 400 and
+        // report it as the cause. The 400 is deliberately not the
+        // lowest-numbered failure, so reporting the smallest failing input
+        // instead of the first in time would fail this test.
         let endpoint = fake_endpoint(|state, _attempt| {
             if state == "bad" {
                 (400, json!({ "error": "bad input" }))
@@ -1219,7 +1221,7 @@ mod tests {
         })
         .await;
         let target = target(&endpoint.base_url, None, None);
-        let states: Vec<String> = ["bad", "flaky", "doomed"].map(str::to_string).into();
+        let states: Vec<String> = ["flaky", "bad", "doomed"].map(str::to_string).into();
         let run = run_all(
             &target,
             &states,
@@ -1233,10 +1235,10 @@ mod tests {
         )
         .await
         .expect("the run succeeds");
-        assert_eq!(run.cause, Some(0), "the 400 stopped the run, not the 500s");
+        assert_eq!(run.cause, Some(1), "the 400 stopped the run, not the 500s");
         let report = collect_batch(run, &states, None);
         let (index, err) = report.first_failure.expect("a failure is reported");
-        assert_eq!(index, 1, "the cause is input #1, the 400");
+        assert_eq!(index, 2, "the cause is input #2, the 400");
         assert!(
             format!("{err:#}").contains("400"),
             "the cause message mentions the 400, got {err:#}"
