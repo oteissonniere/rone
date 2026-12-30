@@ -395,7 +395,7 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
     // Without continue_on_error the first failure stops the run and the
     // inputs behind it come back NotSent. A build error (unknown variable)
     // propagates bare: it does not depend on the input.
-    let slots = run_all(
+    let run = run_all(
         &target,
         &states,
         &preset,
@@ -411,7 +411,7 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
     // Tally the slots into one report shared with the CLI: counts, warnings
     // and first failure all come from collect_batch, so the two façades
     // cannot drift apart.
-    let report = collect_batch(slots, &states, target.min_confidence);
+    let report = collect_batch(run, &states, target.min_confidence);
     let BatchReport {
         entries,
         warnings,
@@ -457,13 +457,17 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
                 .cloned()
                 .collect();
             if done_entries.is_empty() {
-                return Err(err.context(format!("input #{index} failed")));
+                // Account for every input even when nothing was obtained, so
+                // no failure is hidden behind the first one.
+                return Err(err.context(format!(
+                    "input #{index} failed: {done} result(s) obtained, {failed} input(s) failed, {not_sent} input(s) not sent"
+                )));
             }
             // Account for every input: obtained, failed and not sent, so no
-            // failure is hidden behind the first one.
+            // failure is hidden behind the first one. Same tally as the CLI,
+            // commas and all.
             error_message = Some(format!(
-                "Error: input #{index} failed: {err:#} ({done} result(s) obtained before it; \
-                 {failed} input(s) failed; {not_sent} input(s) not sent)\n"
+                "Error: input #{index} failed: {err:#} ({done} result(s) obtained, {failed} input(s) failed, {not_sent} input(s) not sent)\n"
             ));
             outcome = with_warnings(render(&done_entries), warnings, common.as_json);
         } else {

@@ -20,7 +20,8 @@ use rone::{
 };
 
 use crate::client::{
-    BatchReport, RunAllOpts, RunSlot, collect_batch, get_json, request_url, run_all, run_preset,
+    BatchReport, BatchRun, RunAllOpts, RunSlot, collect_batch, get_json, request_url, run_all,
+    run_preset,
 };
 
 mod client;
@@ -451,7 +452,7 @@ async fn main() -> Result<()> {
             let total_started = Instant::now();
             // Without --continue-on-error the first failure stops the run:
             // later inputs are never sent.
-            let slots = run_all(
+            let run = run_all(
                 &target,
                 &states,
                 &preset,
@@ -467,7 +468,7 @@ async fn main() -> Result<()> {
             // Tally the slots into one report shared with the MCP server:
             // counts, warnings and first failure all come from collect_batch,
             // so the two façades cannot drift apart.
-            let report = collect_batch(slots, &states, target.min_confidence);
+            let report = collect_batch(run, &states, target.min_confidence);
             let BatchReport {
                 entries,
                 warnings,
@@ -486,17 +487,19 @@ async fn main() -> Result<()> {
                     // Show the answers obtained before the failure, then stop.
                     // The renderers keep each entry's original number, so a
                     // partial render still labels inputs as they were sent.
+                    // Nothing was obtained: stdout stays empty and the error
+                    // carries the whole outcome.
                     let done_entries: Vec<BatchEntry> = entries
                         .iter()
                         .filter(|entry| entry.error.is_none())
                         .cloned()
                         .collect();
-                    if done_entries.is_empty() {
-                        return Err(err.context(format!("input #{index} failed")));
+                    if !done_entries.is_empty() {
+                        println!("{}", render_batch(&done_entries, &preset, json, colors));
                     }
-                    println!("{}", render_batch(&done_entries, &preset, json, colors));
                     // Account for every input: obtained, failed and not sent,
-                    // so no failure is hidden behind the first one.
+                    // so no failure is hidden behind the first one — even
+                    // when nothing was obtained at all.
                     return Err(err.context(format!(
                         "input #{index} failed: {done} result(s) obtained, {failed} input(s) failed, {not_sent} input(s) not sent"
                     )));
@@ -562,7 +565,7 @@ async fn main() -> Result<()> {
             // Eval keeps aborting on the first failure, like a batch run
             // without --continue-on-error: retries may still apply per case.
             let inputs: Vec<String> = cases.iter().map(|case| case.input.clone()).collect();
-            let slots = run_all(
+            let run = run_all(
                 &target,
                 &inputs,
                 &preset,
@@ -574,6 +577,19 @@ async fn main() -> Result<()> {
                 },
             )
             .await?;
+            let BatchRun { mut slots, cause } = run;
+            // Stop mode: report the failure that stopped the run — the first
+            // in time — rather than the lowest-numbered failed case, since
+            // concurrent failures land out of order.
+            if let Some(index) = cause {
+                // Take the slot out: we return right away, so its place in
+                // the vector no longer matters.
+                if let RunSlot::Failed(err) = slots.swap_remove(index) {
+                    return Err(err.context(format!("case #{} failed", index + 1)));
+                }
+                // Unreachable: cause is only set on a failed slot.
+                bail!("case #{} failed unexpectedly", index + 1);
+            }
             let mut results = Vec::new();
             for (i, slot) in slots.into_iter().enumerate() {
                 match slot {
