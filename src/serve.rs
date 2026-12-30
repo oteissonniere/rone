@@ -42,7 +42,7 @@ use axum::{
     Router,
     extract::{Path, Request, State},
     http::{
-        HeaderMap, StatusCode,
+        HeaderMap, HeaderName, StatusCode,
         header::{ALLOW, CONTENT_TYPE, HOST, ORIGIN, SET_COOKIE},
         request::Parts,
     },
@@ -1494,6 +1494,36 @@ async fn api_logout() -> (StatusCode, HeaderMap, Json<Value>) {
     (StatusCode::OK, headers, Json(json!({ "ok": true })))
 }
 
+/// The header a Streamable HTTP client sends to state its MCP protocol version.
+const MCP_PROTOCOL_VERSION: HeaderName = HeaderName::from_static("mcp-protocol-version");
+
+/// Resolve the protocol version for an HTTP MCP request.
+///
+/// `initialize` carries the version in its body, so the header is not
+/// consulted; the server answers with its own version there. Otherwise the
+/// `MCP-Protocol-Version` header decides: absent means the 2025-03-26 baseline
+/// (text only), and a version this server does not support is an error the
+/// caller turns into a `400`.
+fn mcp_version(headers: &HeaderMap, value: &Value) -> Result<String, String> {
+    let is_initialize = match value {
+        Value::Array(items) => items
+            .iter()
+            .any(|item| item.get("method").and_then(Value::as_str) == Some("initialize")),
+        single => single.get("method").and_then(Value::as_str) == Some("initialize"),
+    };
+    if is_initialize {
+        return Ok(mcp::PROTOCOL_VERSION.to_string());
+    }
+    match headers
+        .get(MCP_PROTOCOL_VERSION)
+        .and_then(|header| header.to_str().ok())
+    {
+        None => Ok(mcp::DEFAULT_HEADER_VERSION.to_string()),
+        Some(version) if mcp::supports_version(version) => Ok(version.to_string()),
+        Some(version) => Err(format!("Unsupported MCP-Protocol-Version: {version}")),
+    }
+}
+
 /// `POST /mcp`: the MCP server over Streamable HTTP.
 ///
 /// One JSON-RPC message (or a batch, kept for 2024-11-05 clients) per request,
@@ -1502,6 +1532,11 @@ async fn api_logout() -> (StatusCode, HeaderMap, Json<Value>) {
 /// is not valid JSON gets `400` with a `-32700` parse error. The server is
 /// stateless — no `Mcp-Session-Id` is issued, which the spec allows — so no
 /// session state is kept between requests.
+///
+/// The protocol version comes from the `MCP-Protocol-Version` header (an
+/// `initialize` request carries it in its body instead). Absent, it defaults to
+/// the 2025-03-26 baseline; a version this server does not support gets `400`
+/// with a `-32600` error. See [`mcp_version`].
 async fn mcp_post(
     State(app): State<AppState>,
     _auth: BearerAuth,
@@ -1549,12 +1584,31 @@ async fn mcp_post(
         }
     };
 
+    // The protocol version decides whether `outputSchema` and
+    // `structuredContent` are sent. `initialize` pins it from its body; the
+    // other requests read the `MCP-Protocol-Version` header, and an unsupported
+    // version is a `-32600` error rather than a silent fallback.
+    let version = match mcp_version(&headers, &value) {
+        Ok(version) => version,
+        Err(message) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": message },
+                })),
+            )
+                .into_response();
+        }
+    };
+
     // JSON-RPC batch: answer the requests, drop the notifications, and report
     // `202` when nothing in the batch expects a response.
     if let Some(items) = value.as_array() {
         let mut responses = Vec::new();
         for item in items {
-            if let Some(resp) = mcp::handle(&item.to_string(), config.as_ref()).await {
+            if let Some(resp) = mcp::handle(&item.to_string(), config.as_ref(), &version).await {
                 responses.push(resp);
             }
         }
@@ -1564,7 +1618,7 @@ async fn mcp_post(
         return Json(Value::Array(responses)).into_response();
     }
 
-    match mcp::handle(&body, config.as_ref()).await {
+    match mcp::handle(&body, config.as_ref(), &version).await {
         Some(resp) => Json(resp).into_response(),
         // `handle` returns None only for notifications (no `id`), which the
         // spec answers with 202 and no body.
@@ -2467,11 +2521,25 @@ mod tests {
         token: Option<&str>,
         body: &str,
     ) -> (StatusCode, Option<Value>) {
+        mcp_post_json_with_version(base, token, body, None).await
+    }
+
+    /// Like [`mcp_post_json`], but sends the `MCP-Protocol-Version` header when
+    /// `version` is `Some`, so a test can pin the protocol version.
+    async fn mcp_post_json_with_version(
+        base: &str,
+        token: Option<&str>,
+        body: &str,
+        version: Option<&str>,
+    ) -> (StatusCode, Option<Value>) {
         let client = reqwest::Client::new();
         let mut request = client
             .post(format!("{base}/mcp"))
             .header("content-type", "application/json")
             .body(body.to_string());
+        if let Some(version) = version {
+            request = request.header("mcp-protocol-version", version);
+        }
         if let Some(token) = token {
             request = request.bearer_auth(token);
         }
@@ -2956,5 +3024,148 @@ mod tests {
         assert!(text.contains("sales"));
         assert!(text.contains("97.70%"));
         assert!(text.contains("76.10%"));
+    }
+
+    /// With no `MCP-Protocol-Version` header the request is the 2025-03-26
+    /// baseline: text only, so `tools/list` carries no `outputSchema`.
+    #[tokio::test]
+    async fn mcp_tools_list_without_header_has_no_output_schema() {
+        let base = spawn_server(None, vec!["triage".to_string()], None).await;
+        let (status, body) = mcp_post_json(
+            &base,
+            None,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let tools = body.unwrap()["result"]["tools"]
+            .as_array()
+            .cloned()
+            .unwrap();
+        for tool in &tools {
+            assert!(tool.get("outputSchema").is_none());
+        }
+    }
+
+    /// The `MCP-Protocol-Version: 2025-06-18` header turns on structured
+    /// output: `ask` and `batch` advertise an `outputSchema`, the `list_*`
+    /// tools do not.
+    #[tokio::test]
+    async fn mcp_tools_list_with_structured_header_has_output_schema() {
+        let base = spawn_server(None, vec!["triage".to_string()], None).await;
+        let (status, body) = mcp_post_json_with_version(
+            &base,
+            None,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            Some("2025-06-18"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let tools = body.unwrap()["result"]["tools"]
+            .as_array()
+            .cloned()
+            .unwrap();
+        assert!(tools[2].get("outputSchema").is_some());
+        assert!(tools[3].get("outputSchema").is_some());
+        assert!(tools[0].get("outputSchema").is_none());
+        assert!(tools[1].get("outputSchema").is_none());
+    }
+
+    /// A header naming a version this server does not support is refused with
+    /// `400` and a `-32600` error, not silently downgraded.
+    #[tokio::test]
+    async fn mcp_unsupported_protocol_header_gets_400() {
+        let base = spawn_server(None, vec!["triage".to_string()], None).await;
+        let (status, body) = mcp_post_json_with_version(
+            &base,
+            None,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            Some("1999-01-01"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let body = body.unwrap();
+        assert_eq!(body["id"], Value::Null);
+        assert_eq!(body["error"]["code"], -32600);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Unsupported MCP-Protocol-Version:")
+        );
+    }
+
+    /// `initialize` carries its version in the body, so an unsupported header
+    /// is not consulted: the request still succeeds.
+    #[tokio::test]
+    async fn mcp_initialize_ignores_an_unsupported_header() {
+        let base = spawn_server(None, vec!["triage".to_string()], None).await;
+        let (status, body) = mcp_post_json_with_version(
+            &base,
+            None,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            Some("1999-01-01"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.unwrap()["result"]["protocolVersion"], "2025-06-18");
+    }
+
+    /// `tools/call ask` against the mock on the structured version: the text
+    /// blocks are unchanged and `structuredContent` carries the answers and the
+    /// below-threshold id. Without the header, the field is absent.
+    #[tokio::test]
+    async fn mcp_ask_structured_content_against_mock() {
+        let port = spawn_mock().await;
+        let config = Config {
+            default_profile: Some("mock".into()),
+            profiles: BTreeMap::from([(
+                "mock".to_string(),
+                Profile {
+                    base_url: format!("http://127.0.0.1:{port}/v1"),
+                    model: DEFAULT_MODEL.to_string(),
+                    min_confidence: Some(0.9),
+                    api_key: None,
+                    timeout: Some(5),
+                },
+            )]),
+        };
+        let base = spawn_server(Some(config), vec!["triage".to_string()], None).await;
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "ask",
+                "arguments": { "preset": "triage", "state": TEST_STATE, "profile": "mock" }
+            }
+        });
+        let request = request.to_string();
+
+        // Structured version: the field is present with the answers and the
+        // below-threshold id.
+        let (status, body) =
+            mcp_post_json_with_version(&base, None, &request, Some("2025-06-18")).await;
+        assert_eq!(status, StatusCode::OK);
+        let result = &body.unwrap()["result"];
+        let structured = &result["structuredContent"];
+        let answers = structured["answers"].as_object().unwrap();
+        let keys: Vec<&str> = answers.keys().map(String::as_str).collect();
+        // The triage preset asks two questions: department (choice) and
+        // needs_human (noul).
+        assert_eq!(keys, vec!["department", "needs_human"]);
+        let below = structured["below_threshold"].as_array().unwrap();
+        assert_eq!(below.len(), 1);
+        assert_eq!(below[0]["id"], "needs_human");
+        let confidence = below[0]["confidence"].as_f64().unwrap();
+        assert!(
+            confidence < 0.9,
+            "confidence {confidence} should be below threshold"
+        );
+
+        // No header: the 2025-03-26 baseline omits the field, text only.
+        let (status, body) = mcp_post_json(&base, None, &request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.unwrap()["result"].get("structuredContent").is_none());
     }
 }
