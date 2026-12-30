@@ -9,15 +9,15 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::client::run_preset;
+use crate::client::{BatchReport, RunAllOpts, collect_batch, run_all, run_preset};
 use rone::config::{Config, profile_from_env, render_profiles, resolve_target, single_profile};
 use rone::{
-    color::ColorMode, list_presets, load_preset_list, render_answers, render_batch, validate,
+    BatchEntry, Preset, color::ColorMode, list_presets, load_preset_list, render_answers,
+    render_batch, validate,
 };
 
 /// Protocol versions this server understands, newest first.
@@ -260,7 +260,10 @@ fn tools_list() -> Value {
                         "model": common["model"],
                         "base_url": common["base_url"],
                         "profile": common["profile"],
-                        "json": common["json"]
+                        "json": common["json"],
+                        "concurrency": { "type": "integer", "minimum": 1, "description": "At most this many requests in flight at once; 1 (the default) runs them one after another. Requests still start in input order." },
+                        "retries": { "type": "integer", "minimum": 0, "description": "Extra attempts per input for retryable failures (network errors, HTTP 429 and 5xx); 0 by default." },
+                        "continue_on_error": { "type": "boolean", "description": "Keep going after a failed input and report it as an error block; by default the batch stops at the first failure." }
                     },
                     "required": ["preset", "states"]
                 }
@@ -377,6 +380,9 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
     let states = arg_states(args)?;
     let common = common_args(args)?;
     let vars = arg_vars(args)?;
+    let concurrency = arg_concurrency(args)?;
+    let retries = arg_retries(args)?;
+    let continue_on_error = arg_continue_on_error(args)?;
 
     // Resolve the target before loading the preset so an unknown profile
     // fails fast without any network access.
@@ -385,71 +391,98 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
     let preset = load_preset_list(&preset_name)?;
     validate(&preset)?;
 
-    let mut results: Vec<(String, BTreeMap<String, Value>)> = Vec::new();
-    let mut warnings = String::new();
-    // A request that fails mid-batch stops the run, but the answers already
-    // obtained are still returned, followed by the error.
-    let mut failure: Option<(usize, anyhow::Error)> = None;
-    for (i, state) in states.iter().enumerate() {
-        let run = match run_preset(&target, state, &preset, &vars).await {
-            Ok(run) => run,
-            Err(err) if results.is_empty() => return Err(err.context("input #1 failed")),
-            Err(err) => {
-                failure = Some((i + 1, err));
-                break;
-            }
-        };
-        if let Some(min) = target.min_confidence {
-            for (id, conf) in &run.below {
-                match conf {
-                    Some(c) => warnings.push_str(&format!(
-                        "warning: input #{}: answer '{id}': confidence {c:.2} is below threshold {min:.2}\n",
-                        i + 1
-                    )),
-                    None => warnings.push_str(&format!(
-                        "warning: input #{}: answer '{id}': no confidence reported, threshold is {min:.2}\n",
-                        i + 1
-                    )),
-                }
-            }
-        }
-        results.push((state.clone(), run.answers));
-    }
+    // One slot per input, in input order whatever the completion order.
+    // Without continue_on_error the first failure stops the run and the
+    // inputs behind it come back NotSent. A build error (unknown variable)
+    // propagates bare: it does not depend on the input.
+    let slots = run_all(
+        &target,
+        &states,
+        &preset,
+        &vars,
+        &RunAllOpts {
+            concurrency,
+            retries,
+            stop_on_error: !continue_on_error,
+        },
+    )
+    .await?;
+
+    // Tally the slots into one report shared with the CLI: counts, warnings
+    // and first failure all come from collect_batch, so the two façades
+    // cannot drift apart.
+    let report = collect_batch(slots, &states, target.min_confidence);
+    let BatchReport {
+        entries,
+        warnings,
+        done,
+        failed,
+        not_sent,
+        first_failure,
+    } = report;
+    // with_warnings prepends the warnings as text lines, so join them with a
+    // trailing newline the way the CLI prints them to stderr.
+    let warnings = if warnings.is_empty() {
+        String::new()
+    } else {
+        let mut joined = warnings.join("\n");
+        joined.push('\n');
+        joined
+    };
 
     // The latency line is a CLI-only feature: in JSON mode the batch is
-    // rendered through render_batch (the zero duration is ignored there),
-    // and in text mode the numbered blocks are rendered directly so the
-    // MCP output stays unchanged.
-    let text = if common.as_json {
-        let with_latency: Vec<(String, BTreeMap<String, Value>, Duration)> = results
-            .iter()
-            .map(|(state, answers)| (state.clone(), answers.clone(), Duration::ZERO))
-            .collect();
-        render_batch(&with_latency, &preset, true, ColorMode::off())
-    } else {
-        results
-            .iter()
-            .enumerate()
-            .map(|(i, (state, answers))| {
-                format!(
-                    "#{}: {}\n{}",
-                    i + 1,
-                    state,
-                    render_answers(answers, &preset, false, ColorMode::off())
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+    // rendered through render_batch (the duration is ignored there), and in
+    // text mode the numbered blocks are rendered directly so the MCP output
+    // stays unchanged. Failed inputs render as an `error:` line, as in the
+    // CLI error blocks.
+    let render = |shown: &[BatchEntry]| -> String {
+        if common.as_json {
+            render_batch(shown, &preset, true, ColorMode::off())
+        } else {
+            render_batch_text(shown, &preset)
+        }
     };
-    let mut outcome = with_warnings(text, warnings, common.as_json);
-    if let Some((index, err)) = failure {
-        let message = format!(
-            "Error: input #{index} failed: {err:#} (the {} result(s) above were obtained before \
-             it; the remaining {} input(s) were not sent)\n",
-            results.len(),
-            states.len() - index,
-        );
+
+    let mut outcome;
+    let mut error_message: Option<String> = None;
+    let had_failure = first_failure.is_some();
+    if let Some((index, err)) = first_failure {
+        if !continue_on_error {
+            // Show the answers obtained before the failure, then stop. The
+            // first input failing leaves nothing to show: the error is the
+            // whole outcome.
+            let done_entries: Vec<BatchEntry> = entries
+                .iter()
+                .filter(|entry| entry.error.is_none())
+                .cloned()
+                .collect();
+            if done_entries.is_empty() {
+                return Err(err.context(format!("input #{index} failed")));
+            }
+            // Account for every input: obtained, failed and not sent, so no
+            // failure is hidden behind the first one.
+            error_message = Some(format!(
+                "Error: input #{index} failed: {err:#} ({done} result(s) obtained before it; \
+                 {failed} input(s) failed; {not_sent} input(s) not sent)\n"
+            ));
+            outcome = with_warnings(render(&done_entries), warnings, common.as_json);
+        } else {
+            // continue_on_error: every input has an entry, the failures are
+            // error blocks; the outcome is still flagged so the caller sees
+            // the failure.
+            error_message = Some(format!(
+                "Error: {failed} of {} input(s) failed\n",
+                entries.len()
+            ));
+            outcome = with_warnings(render(&entries), warnings, common.as_json);
+        }
+    } else {
+        outcome = with_warnings(render(&entries), warnings, common.as_json);
+    }
+    if had_failure {
         outcome.below = true;
+    }
+    if let Some(message) = error_message {
         if common.as_json {
             // Keep the first block valid JSON: the error joins the notes.
             outcome.notes = Some(outcome.notes.unwrap_or_default() + &message);
@@ -458,6 +491,64 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
         }
     }
     Ok(outcome)
+}
+
+/// Render batch entries as numbered MCP text blocks: `#N: input` followed by
+/// the answers, or by the `error:` line when the input failed — the same
+/// marker as the CLI error blocks. The latency line is a CLI-only feature and
+/// stays out of the MCP output.
+fn render_batch_text(entries: &[BatchEntry], preset: &Preset) -> String {
+    entries
+        .iter()
+        .map(|entry| {
+            let body = match &entry.error {
+                None => render_answers(&entry.answers, preset, false, ColorMode::off()),
+                Some(err) => format!("error: {err}"),
+            };
+            // Label with the entry's original number, so a partial render (a
+            // stop-mode run showing only the inputs obtained before a failure)
+            // keeps the numbers the inputs were sent with.
+            format!("#{}: {}\n{}", entry.index, entry.input, body)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Optional `concurrency` argument: an integer of at least 1, default 1.
+fn arg_concurrency(args: &Value) -> Result<usize> {
+    let Some(v) = args.get("concurrency") else {
+        return Ok(1);
+    };
+    let n = v
+        .as_u64()
+        .with_context(|| "'concurrency' must be an integer of at least 1")?;
+    if n < 1 {
+        bail!("'concurrency' must be at least 1");
+    }
+    Ok(n as usize)
+}
+
+/// Optional `retries` argument: a non-negative integer, default 0.
+fn arg_retries(args: &Value) -> Result<u32> {
+    let Some(v) = args.get("retries") else {
+        return Ok(0);
+    };
+    let n = v
+        .as_u64()
+        .with_context(|| "'retries' must be an integer of at least 0")?;
+    u32::try_from(n).with_context(|| "'retries' must fit in a u32")
+}
+
+/// Optional `continue_on_error` argument: a boolean, default false. A value
+/// that is not a boolean is an error, like the other typed arguments, so a
+/// string such as `"true"` is rejected instead of silently defaulting.
+fn arg_continue_on_error(args: &Value) -> Result<bool> {
+    match args.get("continue_on_error") {
+        None => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .with_context(|| "'continue_on_error' must be a boolean"),
+    }
 }
 
 /// Required string argument: trimmed, non-empty.
@@ -708,6 +799,68 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("preset")
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_tool_advertises_the_fault_tolerance_arguments() {
+        let msg = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+        let resp = handle(msg, None).await.unwrap();
+        let tools = resp["result"]["tools"].as_array().unwrap();
+        let batch = tools
+            .iter()
+            .find(|t| t["name"].as_str() == Some("batch"))
+            .unwrap();
+        let props = batch["inputSchema"]["properties"].as_object().unwrap();
+        for name in ["concurrency", "retries", "continue_on_error"] {
+            assert!(
+                props.contains_key(name),
+                "missing '{name}' in the batch schema"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_a_concurrency_below_one() {
+        let msg = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"batch","arguments":{"preset":"triage","states":["x"],"concurrency":0}}}"#;
+        let resp = handle(msg, None).await.unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("'concurrency' must be at least 1")
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_non_numeric_concurrency_and_retries() {
+        for bad in [
+            r#"{"preset":"triage","states":["x"],"concurrency":"many"}"#,
+            r#"{"preset":"triage","states":["x"],"concurrency":1.5}"#,
+            r#"{"preset":"triage","states":["x"],"retries":-1}"#,
+            r#"{"preset":"triage","states":["x"],"retries":"two"}"#,
+        ] {
+            let msg = format!(
+                r#"{{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{{"name":"batch","arguments":{bad}}}}}"#
+            );
+            let resp = handle(&msg, None).await.unwrap();
+            assert_eq!(resp["result"]["isError"], true, "arguments {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_a_non_boolean_continue_on_error() {
+        // A string such as "true" must be rejected, not silently defaulted,
+        // like the other typed arguments.
+        let msg = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"batch","arguments":{"preset":"triage","states":["x"],"continue_on_error":"true"}}}"#;
+        let resp = handle(msg, None).await.unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("'continue_on_error' must be a boolean")
         );
     }
 

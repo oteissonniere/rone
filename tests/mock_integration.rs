@@ -58,6 +58,15 @@ fn start_mock_server() -> (String, ServerChild) {
     (format!("http://{addr}/v1"), ServerChild(child))
 }
 
+/// A loopback URL whose port has nothing listening: connections are refused,
+/// so every request fails. Used to pin the failure exit codes.
+fn dead_url() -> String {
+    let probe = TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+    let port = probe.local_addr().expect("local addr").port();
+    drop(probe);
+    format!("http://127.0.0.1:{port}")
+}
+
 /// A temp config file with no profiles, so the CLI never sees the local
 /// `rone.toml` (which carries real server profiles).
 fn empty_config() -> PathBuf {
@@ -348,6 +357,147 @@ fn batch_json_exits_3_when_any_answer_is_below_threshold() {
     assert!(stderr.contains("input #1"), "stderr: {stderr}");
     assert!(stderr.contains("input #2"), "stderr: {stderr}");
     drop(server);
+}
+
+#[test]
+fn batch_stops_on_the_first_failure_and_exits_1() {
+    let url = dead_url();
+    let config = empty_config();
+    let file = batch_input_file("inputs-dead-stop.txt", &["one", "two", "three"]);
+
+    let (code, stdout, stderr) = run_rone(&[
+        "--config",
+        config.to_str().unwrap(),
+        "batch",
+        "--preset",
+        "triage",
+        "--file",
+        file.to_str().unwrap(),
+        "--base-url",
+        &url,
+        "--model",
+        "mock",
+    ]);
+
+    // Without --continue-on-error the first failure ends the run: nothing is
+    // rendered and the exit code stays 1, as for any other error.
+    assert_eq!(code, 1, "stderr: {stderr}");
+    assert_eq!(stdout, "", "nothing is rendered when the first input fails");
+    assert!(
+        stderr.starts_with("Error: input #1 failed"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("failed to reach {url}/systemone")),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn batch_continue_on_error_renders_error_blocks_and_exits_4() {
+    let url = dead_url();
+    let config = empty_config();
+    let file = batch_input_file("inputs-dead-continue.txt", &["one", "two"]);
+
+    let (code, stdout, stderr) = run_rone(&[
+        "--config",
+        config.to_str().unwrap(),
+        "batch",
+        "--preset",
+        "triage",
+        "--file",
+        file.to_str().unwrap(),
+        "--base-url",
+        &url,
+        "--model",
+        "mock",
+        "--continue-on-error",
+    ]);
+
+    // Exit code 4: every input was attempted, the failures are rendered as
+    // error blocks and reported through the exit code, not through stderr.
+    assert_eq!(code, 4, "stderr: {stderr}");
+    assert_eq!(
+        stderr, "",
+        "--continue-on-error reports through the exit code"
+    );
+    // Count the rendered block markers, not every "error:" occurrence: the
+    // reqwest message itself contains "tcp connect error: Connection refused".
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| line.starts_with("error:"))
+            .count(),
+        2,
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("error: failed to reach {url}/systemone")),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("total:"), "stdout: {stdout}");
+}
+
+#[test]
+fn batch_rejects_a_concurrency_below_one() {
+    let url = dead_url();
+    let config = empty_config();
+    let file = batch_input_file("inputs-concurrency.txt", &["one"]);
+
+    let (code, _stdout, stderr) = run_rone(&[
+        "--config",
+        config.to_str().unwrap(),
+        "batch",
+        "--preset",
+        "triage",
+        "--file",
+        file.to_str().unwrap(),
+        "--base-url",
+        &url,
+        "--model",
+        "mock",
+        "--concurrency",
+        "0",
+    ]);
+
+    // Usage error: caught by the value parser before anything is sent.
+    assert_eq!(code, 2, "stderr: {stderr}");
+    assert!(stderr.contains("must be at least 1"), "stderr: {stderr}");
+}
+
+#[test]
+fn eval_aborts_on_the_first_failing_case_and_exits_1() {
+    let url = dead_url();
+    let config = empty_config();
+    let dataset = eval_dataset_file(
+        "eval-dead.json",
+        r#"[
+            { "input": "one", "expected": { "department": "sales" } },
+            { "input": "two", "expected": { "department": "sales" } }
+        ]"#,
+    );
+
+    let (code, stdout, stderr) = run_rone(&[
+        "--config",
+        config.to_str().unwrap(),
+        "eval",
+        "--preset",
+        "triage",
+        "--file",
+        dataset.to_str().unwrap(),
+        "--base-url",
+        &url,
+        "--model",
+        "mock",
+    ]);
+
+    // Eval keeps aborting on the first failure: no report, exit code 1.
+    assert_eq!(code, 1, "stderr: {stderr}");
+    assert_eq!(stdout, "", "no report is rendered when a case fails");
+    assert!(
+        stderr.starts_with("Error: case #1 failed"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]

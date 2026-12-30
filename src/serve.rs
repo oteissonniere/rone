@@ -36,7 +36,7 @@ use std::collections::BTreeMap;
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::client::run_preset;
+use crate::client::run_request;
 use crate::mcp;
 use axum::{
     Router,
@@ -1658,9 +1658,8 @@ async fn api_test(
         Err(err) => return error_response(StatusCode::BAD_REQUEST, &format!("{err:#}")),
     };
     // Build once here: a dry-run answer returns the request, and a build
-    // error is a 400 (bad input), not a 502. run_preset builds the request
-    // again for the send — pure and deterministic, so it cannot fail where
-    // this build succeeded.
+    // error is a 400 (bad input), not a 502. The send below runs this same
+    // request, so there is no second build to disagree with the first.
     let request = match build_request(&target.model, &state, &preset, &body.vars) {
         Ok(request) => request,
         Err(err) => return error_response(StatusCode::BAD_REQUEST, &format!("{err:#}")),
@@ -1678,7 +1677,8 @@ async fn api_test(
         );
     }
 
-    let run = match run_preset(&target, &state, &preset, &body.vars).await {
+    // No retries: a single console test fails fast so the editor sees the error.
+    let run = match run_request(&target, &request, 0, None).await {
         Ok(run) => run,
         Err(err) => return error_response(StatusCode::BAD_GATEWAY, &format!("{err:#}")),
     };
