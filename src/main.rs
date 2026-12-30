@@ -9,14 +9,15 @@ use serde_json::Value;
 
 use rone::color::ColorMode;
 use rone::config::{
-    load_config, parse_profiles, profile_from_env, render_profiles, resolve_target, single_profile,
+    Target, load_config, parse_profiles, profile_from_env, render_profiles, resolve_target,
+    single_profile,
 };
 use rone::{
-    BatchEntry, EvalResult, InstallKind, ModelList, build_request, exe_install_kind,
+    BatchEntry, EvalResult, InstallKind, ModelList, build_request, eval_metrics, exe_install_kind,
     format_duration, is_up_to_date, list_presets, load_eval_cases, load_preset_list,
     parse_eval_cases, parse_vars, preset_dirs, read_state, read_states, render_answers,
-    render_batch, render_comparison, render_eval_report, render_latency, render_models,
-    render_presets, validate,
+    render_batch, render_comparison, render_eval_comparison, render_eval_report, render_latency,
+    render_models, render_presets, validate,
 };
 
 use crate::client::{
@@ -168,8 +169,9 @@ enum Command {
         #[arg(short, long, value_name = "PATH")]
         file: Option<PathBuf>,
 
-        /// Profile from the config file (sets base_url, model, api_key, timeout)
-        #[arg(long, value_name = "NAME")]
+        /// Profile from the config file (comma-separated list to compare several
+        /// profiles, e.g. `a,b`; sets base_url, model, api_key, timeout)
+        #[arg(long, value_name = "NAME[,NAME]")]
         profile: Option<String>,
 
         /// Base URL of the /v1/systemone-compatible endpoint (overrides the profile)
@@ -204,6 +206,11 @@ enum Command {
         /// connection errors, 429 and 5xx are retried
         #[arg(long, value_name = "N", default_value_t = 0)]
         retries: u32,
+
+        /// Minimum overall accuracy (0-1) every profile must reach; exit code 5
+        /// when a profile falls below it
+        #[arg(long, value_name = "RATIO", value_parser = parse_confidence)]
+        min_accuracy: Option<f64>,
     },
     /// List the presets available in the presets/ directory.
     ListPresets,
@@ -536,19 +543,24 @@ async fn main() -> Result<()> {
             vars,
             concurrency,
             retries,
+            min_accuracy,
         } => {
             // The RONE_PROFILE environment variable is a fallback for
             // --profile: an explicit flag always wins.
-            let profile = single_profile(profile.or_else(profile_from_env))?;
-            let target = resolve_target(
-                config.as_ref(),
-                profile.as_deref(),
-                base_url.as_deref(),
-                model.as_deref(),
-                None,
-                api_key.as_deref(),
-                timeout,
-            )?;
+            let profile = profile.or_else(profile_from_env);
+            // `--profile a,b` runs the same dataset over several profiles and
+            // compares them; a single profile (or none) keeps the plain output.
+            let profile_names = profile.as_deref().map(parse_profiles).unwrap_or_default();
+            let comparing = profile_names.len() > 1;
+            let names: Vec<Option<&str>> = if comparing {
+                profile_names.iter().map(String::as_str).map(Some).collect()
+            } else if let Some(name) = profile_names.first() {
+                // A single explicit --profile (or RONE_PROFILE): use it as-is.
+                vec![Some(name.as_str())]
+            } else {
+                // None: the config's default profile (or built-in defaults).
+                vec![None]
+            };
             let preset = load_preset_list(&preset)?;
             validate(&preset)?;
             let cases = match &file {
@@ -563,53 +575,116 @@ async fn main() -> Result<()> {
             };
             let vars = parse_vars(&vars)?;
             // Eval keeps aborting on the first failure, like a batch run
-            // without --continue-on-error: retries may still apply per case.
+            // without --continue-on-error: retries may still apply per case,
+            // and in comparison mode a failure stops the whole comparison.
             let inputs: Vec<String> = cases.iter().map(|case| case.input.clone()).collect();
-            let run = run_all(
-                &target,
-                &inputs,
-                &preset,
-                &vars,
-                &RunAllOpts {
-                    concurrency,
-                    retries,
-                    stop_on_error: true,
-                },
-            )
-            .await?;
-            let BatchRun { mut slots, cause } = run;
-            // Stop mode: report the failure that stopped the run — the first
-            // in time — rather than the lowest-numbered failed case, since
-            // concurrent failures land out of order.
-            if let Some(index) = cause {
-                // Take the slot out: we return right away, so its place in
-                // the vector no longer matters.
-                if let RunSlot::Failed(err) = slots.swap_remove(index) {
-                    return Err(err.context(format!("case #{} failed", index + 1)));
-                }
-                // Unreachable: cause is only set on a failed slot.
-                bail!("case #{} failed unexpectedly", index + 1);
+
+            // Resolve every profile before sending anything, so an unknown
+            // name later in the list fails the command before the first
+            // profile's dataset is sent.
+            let mut resolved: Vec<(String, Target)> = Vec::new();
+            for name in &names {
+                let label = name
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "(default)".to_string());
+                let target = resolve_target(
+                    config.as_ref(),
+                    *name,
+                    base_url.as_deref(),
+                    model.as_deref(),
+                    None,
+                    api_key.as_deref(),
+                    timeout,
+                )?;
+                resolved.push((label, target));
             }
-            let mut results = Vec::new();
-            for (i, slot) in slots.into_iter().enumerate() {
-                match slot {
-                    RunSlot::Done(run) => results.push(EvalResult {
-                        input: cases[i].input.clone(),
-                        expected: cases[i].expected.clone(),
-                        answers: run.answers,
-                    }),
-                    RunSlot::Failed(err) => {
-                        return Err(err.context(format!("case #{} failed", i + 1)));
+
+            let mut compared: Vec<(String, String, Vec<EvalResult>)> = Vec::new();
+            for (label, target) in resolved {
+                let run = run_all(
+                    &target,
+                    &inputs,
+                    &preset,
+                    &vars,
+                    &RunAllOpts {
+                        concurrency,
+                        retries,
+                        stop_on_error: true,
+                    },
+                )
+                .await?;
+                let BatchRun { mut slots, cause } = run;
+                // Stop mode: report the failure that stopped the run — the first
+                // in time — rather than the lowest-numbered failed case, since
+                // concurrent failures land out of order.
+                if let Some(index) = cause {
+                    // Take the slot out: we return right away, so its place in
+                    // the vector no longer matters.
+                    if let RunSlot::Failed(err) = slots.swap_remove(index) {
+                        return Err(err.context(format!("case #{} failed", index + 1)));
                     }
-                    // Unreachable with stop_on_error: an unsent case always
-                    // follows a failed one, which has already returned. Kept
-                    // defensive so the match stays honest if that changes.
-                    RunSlot::NotSent => {
-                        bail!("case #{} was not sent: an earlier case failed", i + 1);
+                    // Unreachable: cause is only set on a failed slot.
+                    bail!("case #{} failed unexpectedly", index + 1);
+                }
+                let mut results = Vec::new();
+                for (i, slot) in slots.into_iter().enumerate() {
+                    match slot {
+                        RunSlot::Done(run) => results.push(EvalResult {
+                            input: cases[i].input.clone(),
+                            expected: cases[i].expected.clone(),
+                            answers: run.answers,
+                        }),
+                        RunSlot::Failed(err) => {
+                            return Err(err.context(format!("case #{} failed", i + 1)));
+                        }
+                        // Unreachable with stop_on_error: an unsent case always
+                        // follows a failed one, which has already returned. Kept
+                        // defensive so the match stays honest if that changes.
+                        RunSlot::NotSent => {
+                            bail!("case #{} was not sent: an earlier case failed", i + 1);
+                        }
                     }
                 }
+                compared.push((label, target.model.clone(), results));
             }
-            println!("{}", render_eval_report(&results, &preset, json, colors));
+
+            if comparing {
+                println!(
+                    "{}",
+                    render_eval_comparison(&compared, &preset, json, colors)
+                );
+            } else {
+                println!(
+                    "{}",
+                    render_eval_report(&compared[0].2, &preset, json, colors)
+                );
+            }
+            if let Some(min) = min_accuracy {
+                // Every profile must reach the required overall accuracy; a
+                // single profile is gated the same way, so CI scripts can use
+                // one flag whether the dataset ran over one profile or several.
+                let mut below = false;
+                for (label, _, results) in &compared {
+                    let metrics = eval_metrics(results, &preset);
+                    if metrics.overall.accuracy < min {
+                        below = true;
+                        let prefix = if comparing {
+                            format!("profile '{label}': ")
+                        } else {
+                            String::new()
+                        };
+                        eprintln!(
+                            "{prefix}accuracy {:.2} is below the required {min:.2}",
+                            metrics.overall.accuracy
+                        );
+                    }
+                }
+                if below {
+                    // Exit code 5: the dataset ran fine, but the accuracy is
+                    // below the required minimum.
+                    std::process::exit(5);
+                }
+            }
         }
         Command::ListPresets => {
             if preset_dirs().is_empty() {
