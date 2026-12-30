@@ -1340,7 +1340,9 @@ fn render_confusion(matrix: &ConfusionMatrix, colors: ColorMode) -> String {
         + 2;
     let mut out = String::new();
     out.push_str(&colors.bold(&format!("confusion: {}\n", matrix.question)));
-    out.push_str(&" ".repeat(2));
+    // Reserve the label column's width so every header column sits directly
+    // above the counts it labels, not shifted into the label column.
+    out.push_str(&" ".repeat(2 + width));
     for col in &matrix.columns {
         out.push_str(&format!("{:>width$}", col, width = width));
     }
@@ -2831,11 +2833,11 @@ instructions = "A human must handle this."
             r#"{"department": {"choice": "technical"}}"#,
         )];
         let report = render_eval_report(&results, &preset, false, ColorMode::off());
-        // Columns right-aligned over the widest label plus two spaces, rows
-        // left-aligned with the same width.
+        // Columns right-aligned over the widest label plus two spaces; the
+        // header reserves the label column so each column sits over its counts.
         assert_eq!(
             report,
-            "eval: 1 inputs, 1 answers\n  department    0/1  0.0%\nconfusion: department\n      billing  technical\n  billing              0          1\nmisses:\n  [1] \"one\"\n      department: expected billing, got technical\n"
+            "eval: 1 inputs, 1 answers\n  department    0/1  0.0%\nconfusion: department\n                 billing  technical\n  billing              0          1\nmisses:\n  [1] \"one\"\n      department: expected billing, got technical\n"
         );
     }
 

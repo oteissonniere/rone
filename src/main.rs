@@ -9,7 +9,8 @@ use serde_json::Value;
 
 use rone::color::ColorMode;
 use rone::config::{
-    load_config, parse_profiles, profile_from_env, render_profiles, resolve_target, single_profile,
+    Target, load_config, parse_profiles, profile_from_env, render_profiles, resolve_target,
+    single_profile,
 };
 use rone::{
     BatchEntry, EvalResult, InstallKind, ModelList, build_request, eval_metrics, exe_install_kind,
@@ -578,7 +579,10 @@ async fn main() -> Result<()> {
             // and in comparison mode a failure stops the whole comparison.
             let inputs: Vec<String> = cases.iter().map(|case| case.input.clone()).collect();
 
-            let mut compared: Vec<(String, String, Vec<EvalResult>)> = Vec::new();
+            // Resolve every profile before sending anything, so an unknown
+            // name later in the list fails the command before the first
+            // profile's dataset is sent.
+            let mut resolved: Vec<(String, Target)> = Vec::new();
             for name in &names {
                 let label = name
                     .map(str::to_string)
@@ -592,6 +596,11 @@ async fn main() -> Result<()> {
                     api_key.as_deref(),
                     timeout,
                 )?;
+                resolved.push((label, target));
+            }
+
+            let mut compared: Vec<(String, String, Vec<EvalResult>)> = Vec::new();
+            for (label, target) in resolved {
                 let run = run_all(
                     &target,
                     &inputs,

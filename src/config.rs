@@ -341,7 +341,7 @@ pub fn single_profile(profile: Option<String>) -> Result<Option<String>> {
     if names.len() > 1 {
         bail!(
             "several profiles given ('{raw}'): comparing profiles is only supported by \
-             `rone ask`; pick one profile here"
+             `rone ask` and `rone eval`; pick one profile here"
         );
     }
     Ok(names.pop())
@@ -728,7 +728,10 @@ api_key = "env:RONE_TEST_KEY"
         );
         assert_eq!(single_profile(Some(",".into())).unwrap(), None);
         let err = single_profile(Some("a,b".into())).unwrap_err().to_string();
-        assert!(err.contains("'a,b'") && err.contains("rone ask"), "{err}");
+        assert!(
+            err.contains("'a,b'") && err.contains("rone ask") && err.contains("rone eval"),
+            "{err}"
+        );
     }
 
     #[test]

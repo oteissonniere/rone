@@ -1044,3 +1044,34 @@ fn eval_min_accuracy_met_exactly_exits_0() {
     );
     drop(server);
 }
+
+#[test]
+fn eval_resolves_every_profile_before_sending_anything() {
+    // Profile `a` points at a dead endpoint. If profiles were resolved lazily
+    // during execution, `a`'s dataset would be sent first and the run would
+    // fail on the connection instead. Resolving every profile up front makes
+    // the unknown name `typo` fail before anything is sent — so the error names
+    // the profile, not the connection, and nothing is printed.
+    let dead = dead_url();
+    let config = comparison_config(&dead, "eval-cmp-badprofile.toml");
+    let dataset = half_accuracy_dataset("eval-cmp-badprofile-ds.json");
+
+    let (code, stdout, stderr) = run_rone(&[
+        "--config",
+        config.to_str().unwrap(),
+        "eval",
+        "--preset",
+        "triage",
+        "--file",
+        dataset.to_str().unwrap(),
+        "--profile",
+        "a,typo",
+    ]);
+
+    assert_eq!(code, 1, "stderr: {stderr}");
+    assert!(
+        stderr.contains("unknown profile 'typo'"),
+        "the unknown profile fails, not the dead connection: {stderr}"
+    );
+    assert!(stdout.is_empty(), "nothing ran, so no report: {stdout}");
+}
