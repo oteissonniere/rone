@@ -932,89 +932,386 @@ pub struct EvalResult {
 /// One miss in an eval report: the case index (1-based), its input, the
 /// question, and the expected vs. got values (`<missing>` when the model
 /// answered nothing).
-struct EvalMiss {
+#[derive(Debug, PartialEq, Serialize)]
+pub struct EvalMiss {
+    /// The 1-based index of the case in the dataset (kept out of the JSON
+    /// shape, which keys misses by input and question).
+    #[serde(skip)]
     index: usize,
-    input: String,
-    question: String,
-    expected: String,
-    got: String,
+    pub input: String,
+    pub question: String,
+    pub expected: String,
+    pub got: String,
 }
 
-/// Render the eval report: per-question accuracy over all cases plus the
-/// list of misses, or a JSON object with the same tallies.
+/// The accuracy of one question over every case that expected it.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct QuestionTally {
+    pub question: String,
+    pub correct: usize,
+    pub total: usize,
+    pub accuracy: f64,
+}
+
+/// The overall accuracy over every question of every case.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct OverallTally {
+    pub correct: usize,
+    pub total: usize,
+    pub accuracy: f64,
+}
+
+/// One row of a confusion matrix: an expected value and the count of every
+/// column it was answered with.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct ConfusionRow {
+    pub label: String,
+    pub counts: Vec<usize>,
+}
+
+/// The confusion matrix of one `choice` question: what was expected (rows)
+/// against what came back (columns). Columns are the preset's options, then
+/// unexpected answers in first-seen order, then `<missing>` when a labeled
+/// case came back empty. Rows are the expected values that appear, in option
+/// order and then first-seen order.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct ConfusionMatrix {
+    pub question: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<ConfusionRow>,
+}
+
+/// The mean absolute distance of a `score` question from its expected value,
+/// over the labeled cases where both sides are numbers.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct ScoreDistance {
+    pub question: String,
+    pub mean: f64,
+    pub count: usize,
+}
+
+/// One calibration bucket: how many answers landed in a confidence range of
+/// 0.1 width, and how many of them were correct.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct CalibrationBucket {
+    pub min: f64,
+    pub max: f64,
+    pub count: usize,
+    pub correct: usize,
+    pub accuracy: f64,
+}
+
+/// Everything an eval report computes over the results: the tallies, the
+/// misses, and the extra metrics (confusion matrices, score distances,
+/// calibration buckets).
+#[derive(Debug)]
+pub struct EvalMetrics {
+    pub inputs: usize,
+    pub answers: usize,
+    pub questions: Vec<QuestionTally>,
+    pub misses: Vec<EvalMiss>,
+    pub confusion: Vec<ConfusionMatrix>,
+    pub score_distances: Vec<ScoreDistance>,
+    pub calibration: Vec<CalibrationBucket>,
+    pub overall: OverallTally,
+}
+
+/// Compute every metric of an eval report: per-question and overall
+/// accuracy, the misses, one confusion matrix per `choice` question the
+/// dataset has expected answers for, the mean distance of each `score`
+/// question from its expected value, and calibration buckets (accuracy per
+/// 0.1-wide confidence range, over the expected answers that carry a
+/// confidence). `noul` questions carry a confidence but get no confusion
+/// matrix: a verdict has only two values, and the tallies already say how
+/// many were right.
+pub fn eval_metrics(results: &[EvalResult], preset: &Preset) -> EvalMetrics {
+    let levels = score_levels(preset);
+    let (questions, misses) = tally_eval(results, &levels);
+    let total: usize = questions.iter().map(|(_, _, t)| *t).sum();
+    let correct: usize = questions.iter().map(|(_, c, _)| *c).sum();
+
+    // Every labeled case, as (question id, expected, answer) triples in case
+    // order. The confusion and score metrics work on these; calibration
+    // skips the answers without a confidence.
+    let null = Value::Null;
+    let labeled: Vec<(&str, &Value, &Value)> = results
+        .iter()
+        .flat_map(|r| {
+            r.expected
+                .iter()
+                .map(|(q, want)| (q.as_str(), want, r.answers.get(q).unwrap_or(&null)))
+        })
+        .collect();
+
+    let mut confusion = Vec::new();
+    let mut score_distances = Vec::new();
+    for (id, def) in &preset.questions {
+        let entries: Vec<(&Value, &Value)> = labeled
+            .iter()
+            .filter(|(q, ..)| *q == id)
+            .map(|(_, want, answer)| (*want, *answer))
+            .collect();
+        if entries.is_empty() {
+            continue;
+        }
+        match def.kind {
+            QuestionType::Choice => {
+                if let Some(matrix) = build_confusion(id, &def.options, &entries) {
+                    confusion.push(matrix);
+                }
+            }
+            QuestionType::Score => {
+                if let Some(distance) = build_score_distance(id, &entries) {
+                    score_distances.push(distance);
+                }
+            }
+            QuestionType::Noul => {}
+        }
+    }
+
+    // Calibration: the confidence-bearing answers over the labeled cases, in
+    // ten buckets of 0.1. A confidence outside 0..1 is clamped into the end
+    // buckets rather than dropped, so a broken model answer still counts.
+    let mut buckets = [(0usize, 0usize); 10];
+    for (_, want, answer) in &labeled {
+        let conf = match answer_confidence(answer) {
+            Some(c) if c.is_finite() => c,
+            _ => continue,
+        };
+        let index = (conf.clamp(0.0, 1.0) * 10.0).floor() as usize;
+        let bucket = &mut buckets[index.min(9)];
+        bucket.0 += 1;
+        if answer_matches(answer, want) {
+            bucket.1 += 1;
+        }
+    }
+    let calibration: Vec<CalibrationBucket> = buckets
+        .iter()
+        .enumerate()
+        .filter(|(_, (count, _))| *count > 0)
+        .map(|(i, (count, correct))| CalibrationBucket {
+            min: i as f64 / 10.0,
+            max: (i + 1) as f64 / 10.0,
+            count: *count,
+            correct: *correct,
+            accuracy: accuracy_ratio(*correct, *count),
+        })
+        .collect();
+
+    EvalMetrics {
+        inputs: results.len(),
+        answers: total,
+        questions: questions
+            .iter()
+            .map(|(q, c, t)| QuestionTally {
+                question: q.clone(),
+                correct: *c,
+                total: *t,
+                accuracy: accuracy_ratio(*c, *t),
+            })
+            .collect(),
+        misses,
+        confusion,
+        score_distances,
+        calibration,
+        overall: OverallTally {
+            correct,
+            total,
+            accuracy: accuracy_ratio(correct, total),
+        },
+    }
+}
+
+/// Build the confusion matrix of one `choice` question from the (expected,
+/// answer) pairs of the labeled cases. Cases whose expected value is
+/// unusable are left out, like the tallies do. `None` when no case is left.
+fn build_confusion(
+    question: &str,
+    options: &[String],
+    entries: &[(&Value, &Value)],
+) -> Option<ConfusionMatrix> {
+    let mut columns: Vec<String> = options.to_vec();
+    let mut column_index: BTreeMap<String, usize> = BTreeMap::new();
+    for (i, col) in columns.iter().enumerate() {
+        column_index.entry(col.clone()).or_insert(i);
+    }
+    let mut rows: Vec<String> = Vec::new();
+    let mut row_index: BTreeMap<String, usize> = BTreeMap::new();
+    // (option index or usize::MAX for an unexpected row, first-seen order)
+    let mut row_order: Vec<(usize, usize)> = Vec::new();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for (want, answer) in entries {
+        let label = match expected_value(want) {
+            Some(label) => label,
+            None => continue,
+        };
+        let got = answer_value(answer).unwrap_or_else(|| "<missing>".to_string());
+        let col = match column_index.get(&got) {
+            Some(i) => *i,
+            None => {
+                columns.push(got.clone());
+                column_index.insert(got, columns.len() - 1);
+                columns.len() - 1
+            }
+        };
+        let row = match row_index.get(&label) {
+            Some(i) => *i,
+            None => {
+                let order_key = column_index.get(&label).copied().unwrap_or(usize::MAX);
+                rows.push(label.clone());
+                row_index.insert(label, rows.len() - 1);
+                row_order.push((order_key, row_order.len()));
+                rows.len() - 1
+            }
+        };
+        pairs.push((row, col));
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    let mut counts: Vec<Vec<usize>> = rows.iter().map(|_| vec![0; columns.len()]).collect();
+    for (row, col) in &pairs {
+        counts[*row][*col] += 1;
+    }
+    // Rows in option order, then unexpected expected values in first-seen
+    // order; a stable sort keeps the first-seen part in order.
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by_key(|i| row_order[*i]);
+    let rows: Vec<ConfusionRow> = order
+        .into_iter()
+        .map(|i| ConfusionRow {
+            label: rows[i].clone(),
+            counts: counts[i].clone(),
+        })
+        .collect();
+    Some(ConfusionMatrix {
+        question: question.to_string(),
+        columns,
+        rows,
+    })
+}
+
+/// The mean absolute distance of a `score` question from its expected value,
+/// over the labeled cases where both sides are numbers (an expected value
+/// like `"yes"` or a missing answer does not count). `None` when no case
+/// qualifies.
+fn build_score_distance(question: &str, entries: &[(&Value, &Value)]) -> Option<ScoreDistance> {
+    let mut sum = 0.0;
+    let mut count = 0;
+    for (want, answer) in entries {
+        let want = expected_value(want).and_then(|s| s.parse::<f64>().ok());
+        let got = score_value(answer);
+        if let (Some(want), Some(got)) = (want, got) {
+            sum += (want - got).abs();
+            count += 1;
+        }
+    }
+    if count == 0 {
+        None
+    } else {
+        Some(ScoreDistance {
+            question: question.to_string(),
+            mean: sum / count as f64,
+            count,
+        })
+    }
+}
+
+/// Render the eval report: per-question accuracy over all cases, the
+/// confusion matrix of every `choice` question, the mean distance of every
+/// `score` question, calibration buckets, and the list of misses — or the
+/// JSON object carrying the same data.
 pub fn render_eval_report(
     results: &[EvalResult],
     preset: &Preset,
     as_json: bool,
     colors: ColorMode,
 ) -> String {
-    let levels = score_levels(preset);
-    let (questions, misses) = tally_eval(results, &levels);
-    let total: usize = questions.iter().map(|(_, _, t)| *t).sum();
-    let correct: usize = questions.iter().map(|(_, c, _)| *c).sum();
+    let metrics = eval_metrics(results, preset);
     if as_json {
-        let questions: Vec<Value> = questions
-            .iter()
-            .map(|(q, c, t)| {
-                json!({
-                    "question": q,
-                    "correct": c,
-                    "total": t,
-                    "accuracy": accuracy_ratio(*c, *t),
-                })
-            })
-            .collect();
-        let misses: Vec<Value> = misses
-            .iter()
-            .map(|m| {
-                json!({
-                    "input": m.input,
-                    "question": m.question,
-                    "expected": m.expected,
-                    "got": m.got,
-                })
-            })
-            .collect();
-        return serde_json::to_string_pretty(&json!({
-            "inputs": results.len(),
-            "answers": total,
-            "questions": questions,
-            "misses": misses,
-            "overall": {
-                "correct": correct,
-                "total": total,
-                "accuracy": accuracy_ratio(correct, total),
-            },
-        }))
-        .unwrap_or_default();
+        eval_report_json(&metrics)
+    } else {
+        render_eval_text(&metrics, colors)
     }
+}
+
+/// The JSON form of the eval metrics: the shape [`render_eval_report`] has
+/// always produced, plus `confusion`, `score_distance` and `calibration`
+/// (empty arrays when a metric has nothing to show).
+fn eval_report_json(metrics: &EvalMetrics) -> String {
+    serde_json::to_string_pretty(&eval_report_json_value(metrics)).unwrap_or_default()
+}
+
+/// The JSON metrics as a value, for nesting inside a bigger document (the
+/// profile comparison).
+fn eval_report_json_value(metrics: &EvalMetrics) -> Value {
+    json!({
+        "inputs": metrics.inputs,
+        "answers": metrics.answers,
+        "questions": metrics.questions,
+        "misses": metrics.misses,
+        "confusion": metrics.confusion,
+        "score_distance": metrics.score_distances,
+        "calibration": metrics.calibration,
+        "overall": metrics.overall,
+    })
+}
+
+/// The text form of the eval metrics: the header, per-question accuracy, the
+/// confusion matrices, the score distances, the calibration buckets, and the
+/// misses (or `all answers match`).
+fn render_eval_text(metrics: &EvalMetrics, colors: ColorMode) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "{}\n",
         colors.bold(&format!(
             "eval: {} inputs, {} answers",
-            results.len(),
-            total
+            metrics.inputs, metrics.answers
         ))
     ));
-    for (q, c, t) in &questions {
-        let ratio = accuracy_ratio(*c, *t);
-        let pct = format!("{:.1}%", ratio * 100.0);
+    for q in &metrics.questions {
+        let pct = format!("{:.1}%", q.accuracy * 100.0);
         out.push_str(&format!(
             "  {:12}  {}/{}  {}\n",
-            q,
-            c,
-            t,
-            paint_accuracy(colors, &pct, ratio)
+            q.question,
+            q.correct,
+            q.total,
+            paint_accuracy(colors, &pct, q.accuracy)
         ));
     }
-    if misses.is_empty() {
+    for matrix in &metrics.confusion {
+        out.push_str(&render_confusion(matrix, colors));
+    }
+    if !metrics.score_distances.is_empty() {
+        out.push_str(&colors.bold("score distance:\n"));
+        for d in &metrics.score_distances {
+            out.push_str(&format!(
+                "  {:12}  {:.2} over {} answers\n",
+                d.question, d.mean, d.count
+            ));
+        }
+    }
+    if !metrics.calibration.is_empty() {
+        out.push_str(&colors.bold("calibration:\n"));
+        for b in &metrics.calibration {
+            let pct = format!("{:.1}%", b.accuracy * 100.0);
+            out.push_str(&format!(
+                "  {:.1}-{:.1}:  {}/{} correct ({})\n",
+                b.min,
+                b.max,
+                b.correct,
+                b.count,
+                paint_accuracy(colors, &pct, b.accuracy)
+            ));
+        }
+    }
+    if metrics.misses.is_empty() {
         out.push_str("all answers match\n");
         return out;
     }
     out.push_str(&colors.bold("misses:\n"));
     let mut last_index: Option<usize> = None;
-    for miss in &misses {
+    for miss in &metrics.misses {
         if last_index != Some(miss.index) {
             out.push_str(&format!("  [{}] {:?}\n", miss.index, miss.input));
             last_index = Some(miss.index);
@@ -1024,6 +1321,89 @@ pub fn render_eval_report(
             miss.question,
             miss.expected,
             colors.red(&miss.got)
+        ));
+    }
+    out
+}
+
+/// Render one confusion matrix: the columns right-aligned over a label
+/// column wide enough for the longest label, one row per expected value.
+fn render_confusion(matrix: &ConfusionMatrix, colors: ColorMode) -> String {
+    let width = matrix
+        .columns
+        .iter()
+        .map(|c| c.len())
+        .chain(matrix.rows.iter().map(|r| r.label.len()))
+        .max()
+        .unwrap_or(1)
+        .max(1)
+        + 2;
+    let mut out = String::new();
+    out.push_str(&colors.bold(&format!("confusion: {}\n", matrix.question)));
+    out.push_str(&" ".repeat(2));
+    for col in &matrix.columns {
+        out.push_str(&format!("{:>width$}", col, width = width));
+    }
+    out.push('\n');
+    for row in &matrix.rows {
+        out.push_str(&format!("  {:<width$}", row.label, width = width));
+        for count in &row.counts {
+            out.push_str(&format!("{:>width$}", count, width = width));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Render an eval comparison across profiles: each profile's full report in
+/// its own block, then a summary line with the overall accuracy of every
+/// profile. JSON: an array of `{profile, model, report}` objects.
+pub fn render_eval_comparison(
+    profiles: &[(String, String, Vec<EvalResult>)],
+    preset: &Preset,
+    as_json: bool,
+    colors: ColorMode,
+) -> String {
+    let computed: Vec<(String, String, EvalMetrics)> = profiles
+        .iter()
+        .map(|(profile, model, results)| {
+            (
+                profile.clone(),
+                model.clone(),
+                eval_metrics(results, preset),
+            )
+        })
+        .collect();
+    if as_json {
+        let entries: Vec<Value> = computed
+            .iter()
+            .map(|(profile, model, metrics)| {
+                json!({
+                    "profile": profile,
+                    "model": model,
+                    "report": eval_report_json_value(metrics),
+                })
+            })
+            .collect();
+        return serde_json::to_string_pretty(&entries).unwrap_or_default();
+    }
+    let mut out = String::new();
+    for (i, (profile, model, metrics)) in computed.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "{}\n",
+            colors.bold(&format!("--- {profile} ({model}) ---"))
+        ));
+        out.push_str(&render_eval_text(metrics, colors));
+    }
+    out.push_str(&colors.bold("summary:\n"));
+    for (profile, _, metrics) in &computed {
+        let pct = format!("{:.1}%", metrics.overall.accuracy * 100.0);
+        out.push_str(&format!(
+            "  {profile}: {}\n",
+            paint_accuracy(colors, &pct, metrics.overall.accuracy)
         ));
     }
     out
@@ -2253,12 +2633,257 @@ instructions = "A human must handle this."
         vec![case1, case2]
     }
 
+    /// One labeled case, built from JSON strings: the shape every eval test
+    /// needs (input, expected map, answers map).
+    fn case(input: &str, expected: &str, answers: &str) -> EvalResult {
+        EvalResult {
+            input: input.to_string(),
+            expected: serde_json::from_str(expected).unwrap(),
+            answers: serde_json::from_str(answers).unwrap(),
+        }
+    }
+
     #[test]
     fn render_eval_report_tallies_questions_and_misses() {
         let report = render_eval_report(&eval_results(), &bare_preset(), false, ColorMode::off());
+        // Only the `noul` 0.8 answer carries a confidence, so calibration has
+        // one bucket; the choice and score answers carry none.
         assert_eq!(
             report,
-            "eval: 2 inputs, 4 answers\n  department    1/2  50.0%\n  needs_human   1/1  100.0%\n  severity      0/1  0.0%\nmisses:\n  [2] \"My router keeps dropping\"\n      department: expected technical, got sales\n      severity: expected 4, got 5\n"
+            "eval: 2 inputs, 4 answers\n  department    1/2  50.0%\n  needs_human   1/1  100.0%\n  severity      0/1  0.0%\ncalibration:\n  0.8-0.9:  1/1 correct (100.0%)\nmisses:\n  [2] \"My router keeps dropping\"\n      department: expected technical, got sales\n      severity: expected 4, got 5\n"
+        );
+    }
+
+    #[test]
+    fn eval_metrics_counts_confusion_rows_and_columns() {
+        let preset = preset_of(vec![(
+            "department",
+            question(QuestionType::Choice, vec!["billing", "technical", "sales"]),
+        )]);
+        let results = vec![
+            case(
+                "one",
+                r#"{"department": "billing"}"#,
+                r#"{"department": {"choice": "billing"}}"#,
+            ),
+            case(
+                "two",
+                r#"{"department": "billing"}"#,
+                r#"{"department": {"choice": "technical"}}"#,
+            ),
+            // No answer at all: the <missing> column.
+            case("three", r#"{"department": "technical"}"#, r#"{}"#),
+            // An answer outside the options: a first-seen column.
+            case(
+                "four",
+                r#"{"department": "sales"}"#,
+                r#"{"department": {"choice": "finance"}}"#,
+            ),
+            // An expected value outside the options: a row after the options.
+            case(
+                "five",
+                r#"{"department": "finance"}"#,
+                r#"{"department": {"choice": "billing"}}"#,
+            ),
+        ];
+        let metrics = eval_metrics(&results, &preset);
+        assert_eq!(metrics.confusion.len(), 1);
+        let matrix = &metrics.confusion[0];
+        assert_eq!(matrix.question, "department");
+        // Options first, then <missing> and the unexpected answer in
+        // first-seen order.
+        assert_eq!(
+            matrix.columns,
+            vec!["billing", "technical", "sales", "<missing>", "finance"]
+        );
+        assert_eq!(
+            matrix.rows,
+            vec![
+                ConfusionRow {
+                    label: "billing".to_string(),
+                    counts: vec![1, 1, 0, 0, 0],
+                },
+                ConfusionRow {
+                    label: "technical".to_string(),
+                    counts: vec![0, 0, 0, 1, 0],
+                },
+                ConfusionRow {
+                    label: "sales".to_string(),
+                    counts: vec![0, 0, 0, 0, 1],
+                },
+                // An expected value outside the options gets its own row,
+                // after the options, in first-seen order.
+                ConfusionRow {
+                    label: "finance".to_string(),
+                    counts: vec![1, 0, 0, 0, 0],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn eval_metrics_measures_score_distance() {
+        let preset = preset_of(vec![("severity", question(QuestionType::Score, vec![]))]);
+        let results = vec![
+            case("one", r#"{"severity": 4}"#, r#"{"severity": {"score": 5}}"#),
+            case("two", r#"{"severity": 2}"#, r#"{"severity": {"score": 2}}"#),
+            // An expected value that is not a number does not count.
+            case(
+                "three",
+                r#"{"severity": "yes"}"#,
+                r#"{"severity": {"score": 1}}"#,
+            ),
+        ];
+        let metrics = eval_metrics(&results, &preset);
+        assert_eq!(metrics.score_distances.len(), 1);
+        assert_eq!(metrics.score_distances[0].question, "severity");
+        assert_eq!(metrics.score_distances[0].count, 2);
+        assert_eq!(metrics.score_distances[0].mean, 0.5);
+    }
+
+    #[test]
+    fn eval_metrics_buckets_calibration_by_confidence() {
+        let preset = preset_of(vec![
+            (
+                "department",
+                question(QuestionType::Choice, vec!["billing", "technical"]),
+            ),
+            ("needs_human", question(QuestionType::Noul, vec![])),
+        ]);
+        let results = vec![
+            // Confidence 0.0 in the first bucket; the noul verdict carries
+            // max(p, 1 − p) = 0.8 and matches the expected `true`.
+            case(
+                "one",
+                r#"{"department": "billing", "needs_human": true}"#,
+                r#"{"department": {"choice": "billing", "confidence": 0.0}, "needs_human": {"noul": 0.8}}"#,
+            ),
+            // 0.55 in the 0.5-0.6 bucket, wrong.
+            case(
+                "two",
+                r#"{"department": "billing"}"#,
+                r#"{"department": {"choice": "technical", "confidence": 0.55}}"#,
+            ),
+            // 1.0 stays in the last bucket; a confidence above 1 is clamped
+            // into it rather than dropped.
+            case(
+                "three",
+                r#"{"department": "technical"}"#,
+                r#"{"department": {"choice": "technical", "confidence": 1.0}}"#,
+            ),
+            case(
+                "four",
+                r#"{"department": "billing"}"#,
+                r#"{"department": {"choice": "technical", "confidence": 1.7}}"#,
+            ),
+            // No expected value: never part of calibration.
+            case(
+                "five",
+                r#"{}"#,
+                r#"{"department": {"choice": "billing", "confidence": 0.9}}"#,
+            ),
+        ];
+        let metrics = eval_metrics(&results, &preset);
+        assert_eq!(
+            metrics.calibration,
+            vec![
+                CalibrationBucket {
+                    min: 0.0,
+                    max: 0.1,
+                    count: 1,
+                    correct: 1,
+                    accuracy: 1.0,
+                },
+                CalibrationBucket {
+                    min: 0.5,
+                    max: 0.6,
+                    count: 1,
+                    correct: 0,
+                    accuracy: 0.0,
+                },
+                CalibrationBucket {
+                    min: 0.8,
+                    max: 0.9,
+                    count: 1,
+                    correct: 1,
+                    accuracy: 1.0,
+                },
+                CalibrationBucket {
+                    min: 0.9,
+                    max: 1.0,
+                    count: 2,
+                    correct: 1,
+                    accuracy: 0.5,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn render_eval_report_pins_the_confusion_layout() {
+        let preset = preset_of(vec![(
+            "department",
+            question(QuestionType::Choice, vec!["billing", "technical"]),
+        )]);
+        let results = vec![case(
+            "one",
+            r#"{"department": "billing"}"#,
+            r#"{"department": {"choice": "technical"}}"#,
+        )];
+        let report = render_eval_report(&results, &preset, false, ColorMode::off());
+        // Columns right-aligned over the widest label plus two spaces, rows
+        // left-aligned with the same width.
+        assert_eq!(
+            report,
+            "eval: 1 inputs, 1 answers\n  department    0/1  0.0%\nconfusion: department\n      billing  technical\n  billing              0          1\nmisses:\n  [1] \"one\"\n      department: expected billing, got technical\n"
+        );
+    }
+
+    #[test]
+    fn render_eval_comparison_stacks_profiles_and_summarises() {
+        let preset = preset_of(vec![(
+            "department",
+            question(QuestionType::Choice, vec!["billing", "technical"]),
+        )]);
+        let good = vec![case(
+            "one",
+            r#"{"department": "billing"}"#,
+            r#"{"department": {"choice": "billing"}}"#,
+        )];
+        let mixed = vec![
+            case(
+                "one",
+                r#"{"department": "billing"}"#,
+                r#"{"department": {"choice": "billing"}}"#,
+            ),
+            case(
+                "two",
+                r#"{"department": "billing"}"#,
+                r#"{"department": {"choice": "technical"}}"#,
+            ),
+        ];
+        let profiles = vec![
+            ("a".to_string(), "model-a".to_string(), good),
+            ("b".to_string(), "model-b".to_string(), mixed),
+        ];
+        let text = render_eval_comparison(&profiles, &preset, false, ColorMode::off());
+        assert!(text.contains("--- a (model-a) ---"), "{text}");
+        assert!(text.contains("--- b (model-b) ---"), "{text}");
+        assert!(text.contains("summary:"), "{text}");
+        assert!(text.contains("  a: 100.0%"), "{text}");
+        assert!(text.contains("  b: 50.0%"), "{text}");
+
+        let json = render_eval_comparison(&profiles, &preset, true, ColorMode::off());
+        let entries: Vec<Value> = serde_json::from_str(&json).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["profile"], "a");
+        assert_eq!(entries[0]["model"], "model-a");
+        assert_eq!(entries[0]["report"]["overall"]["accuracy"], 1.0);
+        assert_eq!(entries[1]["report"]["overall"]["accuracy"], 0.5);
+        // Every report carries the new metrics.
+        assert_eq!(
+            entries[0]["report"]["confusion"].as_array().unwrap().len(),
+            1
         );
     }
 
@@ -2308,6 +2933,18 @@ instructions = "A human must handle this."
         assert_eq!(value["misses"][1]["question"], "severity");
         assert_eq!(value["misses"][1]["expected"], "4");
         assert_eq!(value["misses"][1]["got"], "5");
+        // The new metrics are always present, empty when nothing to show:
+        // bare_preset has no questions, and only the noul 0.8 answer carries
+        // a confidence.
+        assert_eq!(value["confusion"].as_array().unwrap().len(), 0);
+        assert_eq!(value["score_distance"].as_array().unwrap().len(), 0);
+        let buckets = value["calibration"].as_array().unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0]["min"], 0.8);
+        assert_eq!(buckets[0]["max"], 0.9);
+        assert_eq!(buckets[0]["count"], 1);
+        assert_eq!(buckets[0]["correct"], 1);
+        assert_eq!(buckets[0]["accuracy"], 1.0);
     }
 
     #[test]
