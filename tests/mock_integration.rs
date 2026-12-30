@@ -884,3 +884,163 @@ fn eval_misses_are_listed_with_expected_and_got() {
     );
     drop(server);
 }
+
+/// A dataset with one miss (STATE expects billing, the mock picks sales) and
+/// one match (STATE_2 expects technical), so the overall accuracy is 50%.
+fn half_accuracy_dataset(name: &str) -> PathBuf {
+    eval_dataset_file(
+        name,
+        r#"[
+            { "input": "I was billed twice for the same invoice.",
+              "expected": { "department": "billing" } },
+            { "input": "My router keeps dropping the connection.",
+              "expected": { "department": "technical" } }
+        ]"#,
+    )
+}
+
+#[test]
+fn eval_comparison_renders_one_block_per_profile_and_summarises() {
+    let (url, server) = start_mock_server();
+    let config = comparison_config(&url, "eval-cmp-text.toml");
+    let dataset = half_accuracy_dataset("eval-cmp-ds.json");
+
+    let (code, stdout, stderr) = run_rone(&[
+        "--config",
+        config.to_str().unwrap(),
+        "eval",
+        "--preset",
+        "triage",
+        "--file",
+        dataset.to_str().unwrap(),
+        "--profile",
+        "a,b",
+    ]);
+
+    assert_eq!(code, 0, "stderr: {stderr}");
+    // Each profile gets its own labeled block, then a summary line each.
+    assert!(stdout.contains("--- a (mock) ---"), "stdout: {stdout}");
+    assert!(stdout.contains("--- b (mock) ---"), "stdout: {stdout}");
+    assert!(stdout.contains("summary:"), "stdout: {stdout}");
+    assert!(stdout.contains("  a: 50.0%"), "stdout: {stdout}");
+    assert!(stdout.contains("  b: 50.0%"), "stdout: {stdout}");
+    // The new metrics flow through end to end: the confusion matrix for the
+    // choice question and the calibration bucket both answers land in.
+    assert!(stdout.contains("confusion: department"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("0.9-1.0:  1/2 correct (50.0%)"),
+        "stdout: {stdout}"
+    );
+    drop(server);
+}
+
+#[test]
+fn eval_comparison_json_is_an_array_of_profile_reports() {
+    let (url, server) = start_mock_server();
+    let config = comparison_config(&url, "eval-cmp-json.toml");
+    let dataset = half_accuracy_dataset("eval-cmp-json-ds.json");
+
+    let (code, stdout, stderr) = run_rone(&[
+        "--config",
+        config.to_str().unwrap(),
+        "eval",
+        "--preset",
+        "triage",
+        "--file",
+        dataset.to_str().unwrap(),
+        "--profile",
+        "a,b",
+        "--json",
+    ]);
+
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let entries: Vec<Value> = serde_json::from_str(&stdout).expect("stdout is a JSON array");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["profile"], "a");
+    assert_eq!(entries[0]["model"], "mock");
+    assert_eq!(entries[1]["profile"], "b");
+    // Each report carries the tallies and the new metrics.
+    assert_eq!(entries[0]["report"]["overall"]["accuracy"], 0.5);
+    assert_eq!(
+        entries[0]["report"]["confusion"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        entries[0]["report"]["calibration"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(entries[1]["report"]["overall"]["accuracy"], 0.5);
+    drop(server);
+}
+
+#[test]
+fn eval_min_accuracy_below_threshold_exits_5_with_the_report() {
+    let (url, server) = start_mock_server();
+    let config = empty_config();
+    let dataset = half_accuracy_dataset("eval-min-below.json");
+
+    // Accuracy is 50%; requiring 60% fails the gate with exit code 5, but the
+    // report is still printed so CI can show what regressed.
+    let (code, stdout, stderr) = run_rone(&[
+        "--config",
+        config.to_str().unwrap(),
+        "eval",
+        "--preset",
+        "triage",
+        "--file",
+        dataset.to_str().unwrap(),
+        "--base-url",
+        &url,
+        "--model",
+        "mock",
+        "--min-accuracy",
+        "0.6",
+    ]);
+
+    assert_eq!(code, 5, "stderr: {stderr}");
+    assert!(
+        stderr.contains("accuracy 0.50 is below the required 0.60"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("eval: 2 inputs, 2 answers"),
+        "the report is still printed: {stdout}"
+    );
+    drop(server);
+}
+
+#[test]
+fn eval_min_accuracy_met_exactly_exits_0() {
+    let (url, server) = start_mock_server();
+    let config = empty_config();
+    let dataset = half_accuracy_dataset("eval-min-exact.json");
+
+    // Requiring exactly the achieved accuracy (50%) passes: the gate is `<`,
+    // not `<=`, so meeting the threshold is not a failure.
+    let (code, stdout, stderr) = run_rone(&[
+        "--config",
+        config.to_str().unwrap(),
+        "eval",
+        "--preset",
+        "triage",
+        "--file",
+        dataset.to_str().unwrap(),
+        "--base-url",
+        &url,
+        "--model",
+        "mock",
+        "--min-accuracy",
+        "0.5",
+    ]);
+
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stderr, "", "a met threshold prints nothing on stderr");
+    assert!(
+        stdout.contains("eval: 2 inputs, 2 answers"),
+        "stdout: {stdout}"
+    );
+    drop(server);
+}
