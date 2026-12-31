@@ -607,9 +607,10 @@ fn validate_config(config: &Config) -> Result<()> {
 ///
 /// On Unix the file is created with mode `0600` and an already-existing file
 /// is tightened to `0600` as well, so a plain-text `api_key` is never left
-/// world-readable. `OpenOptions::mode` only takes effect when the file is
-/// created, hence the explicit `set_permissions` afterwards. Other platforms
-/// keep the default file permissions.
+/// world-readable. The permissions are tightened *before* the contents are
+/// written, so the secret is never briefly world-readable. `OpenOptions::mode`
+/// only takes effect when the file is created, hence the explicit
+/// `set_permissions`. Other platforms keep the default file permissions.
 #[cfg(unix)]
 fn write_config_file(path: &StdPath, content: &str) -> std::io::Result<()> {
     use std::io::Write;
@@ -620,10 +621,11 @@ fn write_config_file(path: &StdPath, content: &str) -> std::io::Result<()> {
         .truncate(true)
         .mode(0o600)
         .open(path)?;
+    // Tighten before writing: an older rone may have left the file
+    // world-readable, and the secret must not sit in a readable file even for an
+    // instant. `mode` above only applies on create, so set them explicitly.
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     file.write_all(content.as_bytes())?;
-    // `mode` applies only on create; tighten a file that already existed (an
-    // older rone may have left it world-readable).
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(())
 }
 
