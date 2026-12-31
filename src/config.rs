@@ -109,10 +109,31 @@ impl Config {
     }
 }
 
-/// Resolve an api_key value: a plain string is used as-is; a value of the
-/// form `env:VAR` is replaced by the contents of the environment variable
-/// `VAR` (an error if it is missing or empty).
+/// Check that an `api_key` value is well-formed before it is stored or used:
+/// a plain string is accepted, while a value of the form `env:VAR` must name a
+/// real variable. A value after `env:` that is not a valid variable name is
+/// rejected without being echoed, so a secret pasted right after `env:` (say
+/// `env:sk-…`) is never surfaced in a stored config or an error message.
+pub fn validate_api_key(raw: &str) -> Result<()> {
+    if let Some(var) = raw.strip_prefix("env:") {
+        // Only a real variable name may be quoted back: a secret pasted right
+        // after `env:` is not a name, and echoing it would leak it. Anything
+        // that is not a name gets a generic message.
+        if !is_env_var_name(var) {
+            bail!(
+                "api_key uses 'env:' followed by an invalid variable name; \
+                 expected 'env:VAR' where VAR is letters, digits or underscores"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Resolve an `api_key` value: a plain string is used as-is, while a value of
+/// the form `env:VAR` is replaced by the contents of the environment variable
+/// `VAR` (an error is returned if it is missing or empty).
 pub fn resolve_api_key(raw: &str) -> Result<String> {
+    validate_api_key(raw)?;
     match raw.strip_prefix("env:") {
         Some(var) => {
             let value = std::env::var(var)
@@ -124,6 +145,18 @@ pub fn resolve_api_key(raw: &str) -> Result<String> {
         }
         None => Ok(raw.to_string()),
     }
+}
+
+/// Whether a string is a usable environment variable name: non-empty, made of
+/// ASCII letters, digits and underscores, and not starting with a digit. Used to
+/// tell a real `env:VAR` reference from a secret pasted right after `env:`.
+fn is_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// The effective request target after merging explicit overrides, the
@@ -195,13 +228,18 @@ pub fn parse_profiles(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Displayable form of an api_key: `env:VAR` references are shown as-is,
-/// literal values are hidden (shown as `set`) so listing profiles never
-/// leaks a secret.
+/// Displayable form of an api_key: a valid `env:VAR` reference is shown
+/// as-is, a literal value is hidden (shown as `set`), and a malformed
+/// `env:` reference is shown as `invalid env reference` — never echoed — so
+/// listing profiles never leaks a secret, including one pasted right after
+/// `env:`.
 fn api_key_display(api_key: &Option<String>) -> Option<&str> {
     match api_key {
-        Some(k) if k.starts_with("env:") => Some(k.as_str()),
-        Some(_) => Some("set"),
+        Some(k) => match k.strip_prefix("env:") {
+            Some(var) if is_env_var_name(var) => Some(k.as_str()),
+            Some(_) => Some("invalid env reference"),
+            None => Some("set"),
+        },
         None => None,
     }
 }
@@ -523,6 +561,61 @@ timeout = 30
     fn resolve_api_key_env_missing_is_an_error() {
         let err = resolve_api_key("env:RONE_TEST_NOT_SET").unwrap_err();
         assert!(err.to_string().contains("RONE_TEST_NOT_SET"));
+    }
+
+    #[test]
+    fn resolve_api_key_rejects_a_secret_pasted_after_env_without_echoing_it() {
+        // `env:sk-…` is a key, not a variable name; the error must not quote it.
+        let err = resolve_api_key("env:sk-abcdef123456").unwrap_err();
+        let message = err.to_string();
+        assert!(
+            !message.contains("sk-abcdef123456"),
+            "the pasted secret must not be echoed, got {message}"
+        );
+        assert!(
+            message.contains("invalid variable name"),
+            "the message points at the malformed reference, got {message}"
+        );
+    }
+
+    #[test]
+    fn is_env_var_name_accepts_names_and_rejects_secrets() {
+        assert!(is_env_var_name("RONE_API_KEY"));
+        assert!(is_env_var_name("_KEY2"));
+        assert!(!is_env_var_name(""));
+        assert!(!is_env_var_name("9KEY"));
+        assert!(!is_env_var_name("sk-abcdef")); // a dash makes it a secret, not a name
+        assert!(!is_env_var_name("sk abc")); // a space is never valid
+    }
+
+    #[test]
+    fn validate_api_key_accepts_names_and_rejects_pasted_secrets() {
+        validate_api_key("sk-literal").unwrap();
+        validate_api_key("env:RONE_API_KEY").unwrap();
+        validate_api_key("env:_KEY2").unwrap();
+        let err = validate_api_key("env:sk-abcdef123456").unwrap_err();
+        assert!(
+            !err.to_string().contains("sk-abcdef123456"),
+            "the pasted secret must not be echoed, got {err}"
+        );
+    }
+
+    #[test]
+    fn api_key_display_never_echoes_a_malformed_env_reference() {
+        assert_eq!(api_key_display(&None), None);
+        assert_eq!(
+            api_key_display(&Some("sk-literal".to_string())),
+            Some("set")
+        );
+        assert_eq!(
+            api_key_display(&Some("env:RONE_API_KEY".to_string())),
+            Some("env:RONE_API_KEY")
+        );
+        // A secret pasted right after `env:` is flagged, never echoed.
+        assert_eq!(
+            api_key_display(&Some("env:sk-abcdef123456".to_string())),
+            Some("invalid env reference")
+        );
     }
 
     #[test]

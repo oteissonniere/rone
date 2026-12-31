@@ -257,6 +257,18 @@ pub(crate) async fn run_request(
                     .context(format!("failed to read the response from {url}")));
             }
         };
+        // A failure quotes the response body in its error message, and some
+        // endpoints echo the API key back ("Incorrect API key provided: …").
+        // Redact it so the key never surfaces in a CLI error, an MCP result or
+        // the console. A success is parsed as JSON and never quoted, so its
+        // body is left untouched.
+        let body = if status.is_success() {
+            body
+        } else if let Some(key) = target.api_key.as_deref().filter(|key| !key.is_empty()) {
+            body.replace(key, "***")
+        } else {
+            body
+        };
         let response =
             parse_endpoint_response(&url, status.is_success(), &status.to_string(), &body)?;
         let elapsed = started.elapsed();
@@ -694,7 +706,37 @@ mod tests {
         }
     }
 
-    /// One noul question, enough for a request to build.
+    /// A key the server quotes back in its error is redacted to `***`.
+    #[tokio::test]
+    async fn run_request_redacts_the_key_a_server_echoes_back() {
+        // Some endpoints reject a key by quoting it ("Incorrect API key
+        // provided: …"). The key must never surface in the error — a failure
+        // reaches the CLI, the MCP `ask` result and the console — so it is
+        // redacted to `***` before the body is quoted.
+        let endpoint = fake_endpoint(|_, _| {
+            (
+                401,
+                json!({ "error": { "message": "Incorrect API key provided: FAKEKEY-echo-456" } }),
+            )
+        })
+        .await;
+        let target = target(&endpoint.base_url, Some("FAKEKEY-echo-456"), None);
+        let request =
+            build_request(&target.model, "state", &preset(), &Default::default()).expect("build");
+        let error = run_request(&target, &request, 0, None)
+            .await
+            .expect_err("the 401 fails the request");
+        let message = format!("{error:#}");
+        assert!(
+            !message.contains("FAKEKEY-echo-456"),
+            "the echoed key must be redacted, got {message}"
+        );
+        assert!(
+            message.contains("***"),
+            "the redaction marker is shown, got {message}"
+        );
+    }
+
     fn preset() -> Preset {
         Preset {
             questions: [(

@@ -603,9 +603,43 @@ fn validate_config(config: &Config) -> Result<()> {
     Config::parse(&content).map(|_| ())
 }
 
+/// Write the config file contents to `path`, creating the file if absent.
+///
+/// On Unix the file is created with mode `0600` and an already-existing file
+/// is tightened to `0600` as well, so a plain-text `api_key` is never left
+/// world-readable. The permissions are tightened *before* the contents are
+/// written, so the secret is never briefly world-readable. `OpenOptions::mode`
+/// only takes effect when the file is created, hence the explicit
+/// `set_permissions`. Other platforms keep the default file permissions.
+#[cfg(unix)]
+fn write_config_file(path: &StdPath, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // Tighten before writing: an older rone may have left the file
+    // world-readable, and the secret must not sit in a readable file even for an
+    // instant. `mode` above only applies on create, so set them explicitly.
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(content.as_bytes())?;
+    Ok(())
+}
+
+/// Write the config file contents to `path` with the platform's default
+/// permissions. See [`write_config_file`] for the Unix `0600` behaviour.
+#[cfg(not(unix))]
+fn write_config_file(path: &StdPath, content: &str) -> std::io::Result<()> {
+    std::fs::write(path, content)
+}
+
 /// Serialize a config to TOML, re-parse it through the standard validation
 /// (`Config::parse`), and write it to `path`, creating parent directories
-/// when needed.
+/// when needed. The file is written with mode `0600` on Unix (see
+/// [`write_config_file`]).
 fn save_config_file(path: &StdPath, config: &Config) -> Result<()> {
     let content = toml::to_string(config).context("failed to serialize config")?;
     Config::parse(&content).with_context(|| "the edited config failed validation")?;
@@ -613,7 +647,8 @@ fn save_config_file(path: &StdPath, config: &Config) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    std::fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))?;
+    write_config_file(path, &content)
+        .with_context(|| format!("failed to write {}", path.display()))?;
     Ok(())
 }
 
@@ -846,16 +881,26 @@ async fn api_delete_preset(
 
 /// `POST /api/profiles`: create or replace a profile in the user config file
 /// (`<config_home>/rone/rone.toml`) — the console manages the user's own
-/// configuration, never versioned files. Returns 400 for an invalid name or
-/// values that fail config validation, 409 when another config file is in
-/// effect (the write would be invisible), 500 for I/O errors. (token-checked
-/// when required)
+/// configuration, never versioned files. Returns 400 for an invalid name, a
+/// malformed `env:` api_key reference, or values that fail config validation,
+/// 409 when another config file is in effect (the write would be invisible),
+/// 500 for I/O errors. (token-checked when required)
 async fn api_upsert_profile(
     State(app): State<AppState>,
     _auth: BearerAuth,
     Json(body): Json<ProfileBody>,
 ) -> (StatusCode, Json<Value>) {
     if let Err(err) = valid_profile_name(&body.name) {
+        return error_response(StatusCode::BAD_REQUEST, &format!("{err:#}"));
+    }
+    // Refuse a malformed `env:` reference at save time: a secret pasted right
+    // after `env:` would otherwise be stored and only fail on the first call.
+    if let Err(err) = body
+        .api_key
+        .as_deref()
+        .map(rone::config::validate_api_key)
+        .unwrap_or(Ok(()))
+    {
         return error_response(StatusCode::BAD_REQUEST, &format!("{err:#}"));
     }
     let result = edit_user_config(&app, |config| {
@@ -1264,8 +1309,8 @@ mod tests {
 
     use super::{
         AppState, DeleteOutcome, INDEX_HTML, LoginBody, ProfileBody, Snapshot, StatusCode,
-        TestBody, api_login, api_logout, api_presets, api_profiles, api_test, authority_host,
-        build_new_preset, check_profile_write, cookie_token, delete_user_preset,
+        TestBody, api_login, api_logout, api_presets, api_profiles, api_test, api_upsert_profile,
+        authority_host, build_new_preset, check_profile_write, cookie_token, delete_user_preset,
         open_access_allowed, preset_payload, preset_payload_for, remove_profile, save_config_file,
         shadowing_dir, token_satisfied, upsert_profile,
     };
@@ -1596,6 +1641,25 @@ mod tests {
         );
     }
 
+    /// A secret pasted right after `env:` is refused at save time with 400, so
+    /// it is never stored; the error names the problem without echoing it.
+    #[tokio::test]
+    async fn api_upsert_profile_refuses_a_secret_pasted_after_env() {
+        let app = app_state(None, Vec::new());
+        let body: ProfileBody =
+            serde_json::from_str(r#"{"name":"leak","api_key":"env:sk-secret-value"}"#).unwrap();
+        let (status, payload) = api_upsert_profile(
+            axum::extract::State(app),
+            super::BearerAuth,
+            axum::extract::Json(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let message = payload.0["error"].as_str().unwrap();
+        assert!(message.contains("invalid variable name"), "{message}");
+        assert!(!message.contains("sk-secret-value"), "{message}");
+    }
+
     const VALID_SOURCE: &str = "[questions.q]\ntype = \"noul\"\ninstructions = \"Is it urgent?\"";
 
     #[test]
@@ -1828,6 +1892,42 @@ mod tests {
         assert!(content.contains(r#"api_key = "env:FOO""#));
         assert_eq!(Config::parse(&content).unwrap(), config);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// A freshly created config file is owner-only (`0600`), so a plain-text
+    /// `api_key` is not world-readable.
+    #[test]
+    #[cfg(unix)]
+    fn config_file_is_written_with_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("cfg-perm-new");
+        let path = dir.join("rone.toml");
+        let mut config = Config::default();
+        upsert_profile(&mut config, &body("prod", true));
+
+        save_config_file(&path, &config).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An already-existing world-readable config file is tightened to `0600`
+    /// on the next write (an older rone may have left it readable).
+    #[test]
+    #[cfg(unix)]
+    fn config_file_tightens_an_existing_world_readable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("cfg-perm-tighten");
+        let path = dir.join("rone.toml");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut config = Config::default();
+        upsert_profile(&mut config, &body("prod", true));
+
+        save_config_file(&path, &config).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
