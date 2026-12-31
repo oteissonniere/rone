@@ -772,7 +772,7 @@ so both sides of a `--min-confidence` threshold are reachable. The integration t
 
 ### Web console
 
-`rone serve` starts an embedded web console (`src/serve.rs`) backing the
+`rone serve` starts an embedded web console (server in `src/serve.rs`, assets in `src/console/`) backing the
 `/v1/systemone` API — a dashboard, a preset/profile editor and a test lab:
 
 ```bash

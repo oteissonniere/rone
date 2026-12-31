@@ -25,6 +25,12 @@ parle à un endpoint `/v1/systemone` compatible (LM Studio, mock local…).
   `/api/state`, `/api/profiles`, `/api/presets`, `/api/test`, accès
   non-loopback protégé par token) + endpoint MCP `POST /mcp` ; écritures dans
   le site config utilisateur uniquement.
+- `src/console/` — assets de la console, embarqués dans le binaire via
+  `include_str!` (`index.html`, `style.css`, `app.js`, `format.js`) et testés
+  (`format.test.js`, node:test). Assemblage : marqueurs `__RONE_CSS__` /
+  `__RONE_FORMAT__` / `__RONE_JS__` dans `index.html`, remplacés au démarrage
+  dans `serve.rs`. Script classique : les fonctions appelées par les `onclick`
+  générés par `app.js` restent globales.
 - `Dockerfile` / `docker-compose.yml` — image multi-arch (rust builder →
   debian slim, user uid 1000) exposant dashboard + `/mcp` sur 8123 ;
   `RONE_SERVE_TOKEN` obligatoire (bind 0.0.0.0) ; volume
@@ -46,6 +52,10 @@ parle à un endpoint `/v1/systemone` compatible (LM Studio, mock local…).
 - `cargo run --bin mock_server` (+ `RONE_MOCK_PORT=<n>`)
 - `cargo run -- serve` — console web embarquée (écritures dans le site
   config utilisateur uniquement, jamais dans le repo)
+- Console JS : `npx --yes @biomejs/biome@2.6.12 lint src/console/*.js
+  --error-on-warnings` (Biome épinglé, linter seul) + `node --test
+  src/console/format.test.js` (formateurs purs + script assemblé) — job
+  `console-js` de ci.yml.
 - `docker compose up -d --build` (+ `RONE_SERVE_TOKEN` exporté) — même console
   + MCP HTTP en conteneur ; smoke docker aussi en CI (job `docker` de ci.yml)
   et image GHCR multi-arch poussée par release.yml
