@@ -170,17 +170,20 @@ where
 }
 
 // Console assets, embedded at compile time so the binary stays self-contained.
-// The shell (`index.html`) carries two assembly markers — `__RONE_CSS__` and
-// `__RONE_JS__`, distinct from the `{{name}}` variables used inside the page —
-// that are replaced once with the stylesheet and the script.
+// The shell (`index.html`) carries three assembly markers — `__RONE_CSS__`,
+// `__RONE_FORMAT__` and `__RONE_JS__`, distinct from the `{{name}}` variables
+// used inside the page — replaced once with the stylesheet, the pure formatting
+// helpers and the application script.
 const CONSOLE_HTML: &str = include_str!("console/index.html");
 const CONSOLE_CSS: &str = include_str!("console/style.css");
+const CONSOLE_FORMAT: &str = include_str!("console/format.js");
 const CONSOLE_JS: &str = include_str!("console/app.js");
 
 /// The console page served at `/`, assembled from the embedded assets.
 static INDEX_HTML: LazyLock<String> = LazyLock::new(|| {
     CONSOLE_HTML
         .replace("__RONE_CSS__", CONSOLE_CSS)
+        .replace("__RONE_FORMAT__", CONSOLE_FORMAT)
         .replace("__RONE_JS__", CONSOLE_JS)
 });
 

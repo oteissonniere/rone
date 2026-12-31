@@ -145,8 +145,6 @@ document.getElementById('lang-fr').onclick = () => setLang('fr');
 let STATE = null;
 let selectedPreset = null;
 
-function esc(s) { return String(s).replace(/[<>&"']/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[c])); }
-function dash(v) { return v == null ? '—' : esc(String(v)); }
 function showErr(msg) { document.getElementById('err').textContent = msg; }
 
 async function api(path, method, bodyObj) {
@@ -345,36 +343,7 @@ function renderTestResult(r) {
   }
   let rows = '';
   for (const id of Object.keys(r.answers)) {
-    const a = r.answers[id];
-    // noul carries verdict confidence: max(p, 1 - p), so a confident "no"
-    // reads as confident, not as a small probability (issue #24).
-    const conf = a.confidence != null ? a.confidence : (a.noul != null ? Math.max(a.noul, 1 - a.noul) : a.prob);
-    const pct = v => (Number(v) * 100).toFixed(1) + ' %';
-    const lvl = (key) => {
-      const lv = r.levels && r.levels[id];
-      const idx = Number(key);
-      if (lv && idx >= 0 && idx < lv.length) {
-        if (Number.isInteger(idx)) return lv[idx];
-        // Non-integer keys (raw model floats) show the rounded level plus the
-        // raw value instead of the bare number (issue #25).
-        return lv[Math.min(lv.length - 1, Math.round(idx))] + ' (' + idx.toFixed(2) + ')';
-      }
-      return String(key);
-    };
-    const probs = a.probabilities ? Object.entries(a.probabilities).map(([k, v]) => esc(lvl(k)) + ' ' + pct(v)).join(', ') : '';
-    // The answer column mirrors the CLI: score shows its level label, choice
-    // its picked option, noul its yes/no verdict with verdict confidence,
-    // prob its percentage.
-    let value;
-    if (a.score != null) value = esc(t('word_score') + ': ' + lvl(a.score));
-    else if (a.noul != null) value = esc((a.noul >= 0.5 ? t('word_yes') : t('word_no')) + ': ' + pct(Math.max(a.noul, 1 - a.noul)));
-    else if (a.prob != null) value = esc(pct(a.prob));
-    else value = dash(a.choice);
-    // Question instructions live under the id, so the table explains what
-    // each question actually asks (issue #26).
-    const instr = r.instructions && r.instructions[id];
-    const note = instr ? '<div class="muted q-note">' + esc(instr) + '</div>' : '';
-    rows += '<tr><td>' + esc(id) + note + '</td><td>' + value + '</td><td>' + (conf != null ? pct(conf) : '—') + '</td><td class="muted">' + probs + '</td></tr>';
+    rows += formatAnswerRow(id, r.answers[id], { t, levels: r.levels, instructions: r.instructions });
   }
   let html = '<p class="muted">' + esc(r.preset) + ' — ' + t('word_model') + ' ' + esc(r.model) + ' — ' + r.elapsed_ms.toFixed(0) + ' ' + t('unit_ms') + '</p>';
   html += '<table><tr><th>' + t('th_question') + '</th><th>' + t('th_answer') + '</th><th>' + t('th_confidence') + '</th><th>' + t('th_probabilities') + '</th></tr>' + rows + '</table>';
