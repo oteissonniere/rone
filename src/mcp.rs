@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use crate::client::{BatchReport, RunAllOpts, collect_batch, run_all, run_preset};
 use rone::config::{Config, profile_from_env, render_profiles, resolve_target, single_profile};
 use rone::{
-    BatchEntry, Preset, color::ColorMode, list_presets, load_preset_list, render_answers,
-    render_batch, validate,
+    BatchEntry, Preset, below_threshold, color::ColorMode, list_presets, load_preset_list,
+    render_answers, render_batch, validate,
 };
 
 /// Protocol versions this server understands, newest first.
@@ -313,8 +313,9 @@ fn tools_list(version: &str) -> Value {
         ]
     });
     // Structured output: `ask` and `batch` describe their `structuredContent`.
-    // Every property is optional and no extra field is allowed, so a client
-    // can rely on the shape without a `required` list.
+    // The server always sends every declared field, so each object lists its
+    // fields as `required` (nested objects included) and allows no extra one:
+    // a typed client can then rely on the shape instead of guarding each field.
     if has_structured_output(version) {
         let tools = result["tools"].as_array_mut().expect("tools is an array");
         tools[2]["outputSchema"] = json!({
@@ -336,10 +337,12 @@ fn tools_list(version: &str) -> Value {
                                 "description": "The confidence, or null when none was reported."
                             }
                         },
+                        "required": ["id", "confidence"],
                         "additionalProperties": false
                     }
                 }
             },
+            "required": ["answers", "below_threshold"],
             "additionalProperties": false
         });
         tools[3]["outputSchema"] = json!({
@@ -354,11 +357,28 @@ fn tools_list(version: &str) -> Value {
                             "index": { "type": "integer", "description": "The input's 1-based number in the batch." },
                             "input": { "type": "string", "description": "The input text that was sent." },
                             "answers": { "type": "object", "description": "The answers, keyed by answer id; empty when the input failed." },
+                            "below_threshold": {
+                                "type": "array",
+                                "description": "This input's answers below the confidence threshold, in answer order, shaped like `ask`. Empty when the input failed or no threshold is set.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": { "type": "string", "description": "The answer id." },
+                                        "confidence": {
+                                            "type": ["number", "null"],
+                                            "description": "The confidence, or null when none was reported."
+                                        }
+                                    },
+                                    "required": ["id", "confidence"],
+                                    "additionalProperties": false
+                                }
+                            },
                             "error": {
                                 "type": ["string", "null"],
                                 "description": "The failure message when the input could not be answered, else null."
                             }
                         },
+                        "required": ["index", "input", "answers", "below_threshold", "error"],
                         "additionalProperties": false
                     }
                 },
@@ -371,6 +391,7 @@ fn tools_list(version: &str) -> Value {
                     "items": { "type": "string" }
                 }
             },
+            "required": ["results", "done", "failed", "not_sent", "warnings"],
             "additionalProperties": false
         });
     }
@@ -630,10 +651,23 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
     let results: Vec<Value> = entries
         .iter()
         .map(|entry| {
+            // This input's below-threshold answers, shaped like `ask` returns,
+            // so a client reads both the same way instead of parsing the warning
+            // lines. Recomputed from the entry's answers with the same threshold
+            // collect_batch used, so it agrees with the warnings above. Empty when
+            // the input failed or no threshold is set.
+            let below: Vec<Value> = match target.min_confidence {
+                Some(min) => below_threshold(&entry.answers, min)
+                    .iter()
+                    .map(|(id, conf)| json!({ "id": id, "confidence": conf }))
+                    .collect(),
+                None => Vec::new(),
+            };
             json!({
                 "index": entry.index,
                 "input": &entry.input,
                 "answers": &entry.answers,
+                "below_threshold": below,
                 "error": entry.error.clone()
             })
         })
@@ -1068,18 +1102,41 @@ mod tests {
         assert!(tools[3].get("outputSchema").is_some());
         assert!(tools[0].get("outputSchema").is_none());
         assert!(tools[1].get("outputSchema").is_none());
-        // The ask schema forbids extra fields and lists both properties, so a
-        // client can rely on the shape without a required list.
+        // The server always sends every declared field, so each schema lists its
+        // fields as required and forbids extra ones: a typed client can rely on
+        // the shape without guarding each field.
         let ask_schema = &tools[2]["outputSchema"];
         assert_eq!(ask_schema["additionalProperties"], false);
         let props = ask_schema["properties"].as_object().unwrap();
         assert!(props.contains_key("answers"));
         assert!(props.contains_key("below_threshold"));
-        // The batch schema describes the tallies alongside the per-input rows.
+        assert_eq!(
+            ask_schema["required"],
+            json!(["answers", "below_threshold"])
+        );
+        // Each below_threshold row is an object with both fields required.
+        let row = &ask_schema["properties"]["below_threshold"]["items"];
+        assert_eq!(row["required"], json!(["id", "confidence"]));
+        // The batch schema describes the tallies alongside the per-input rows,
+        // and every top-level field is required.
         let batch_props = tools[3]["outputSchema"]["properties"].as_object().unwrap();
         for name in ["results", "done", "failed", "not_sent", "warnings"] {
             assert!(batch_props.contains_key(name), "missing '{name}'");
         }
+        assert_eq!(
+            tools[3]["outputSchema"]["required"],
+            json!(["results", "done", "failed", "not_sent", "warnings"])
+        );
+        // Each result row carries the below_threshold list, required too.
+        let row = &tools[3]["outputSchema"]["properties"]["results"]["items"];
+        assert_eq!(
+            row["required"],
+            json!(["index", "input", "answers", "below_threshold", "error"])
+        );
+        assert_eq!(
+            row["properties"]["below_threshold"]["items"]["required"],
+            json!(["id", "confidence"])
+        );
     }
 
     #[tokio::test]
