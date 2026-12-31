@@ -90,3 +90,15 @@ test('formatAnswerRow escapes a hostile choice', () => {
   assert.ok(!row.includes('<script'), 'choice must be escaped');
   assert.ok(row.includes('&lt;script&gt;'), 'escaped choice present');
 });
+
+test('the assembled page script (format.js + app.js) compiles', () => {
+  // The page inlines format.js then app.js into a single <script> (the
+  // __RONE_FORMAT__ then __RONE_JS__ markers in src/console/index.html). Each
+  // file lints cleanly on its own, but a name declared twice across the two,
+  // or any syntax slip, breaks the whole console at load — the 0.6.8 failure
+  // mode. Compiling the concatenation the way the page assembles it catches
+  // what per-file checks cannot see.
+  const appSource = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  new vm.Script(`${source}
+${appSource}`);
+});
