@@ -364,7 +364,12 @@ fn tools_list(version: &str) -> Value {
                 },
                 "done": { "type": "integer", "description": "How many inputs were answered." },
                 "failed": { "type": "integer", "description": "How many inputs failed." },
-                "not_sent": { "type": "integer", "description": "How many inputs were never sent (the run stopped early)." }
+                "not_sent": { "type": "integer", "description": "How many inputs were never sent (the run stopped early)." },
+                "warnings": {
+                    "type": "array",
+                    "description": "Confidence-threshold warnings, one line per answer below the threshold. Empty when no threshold is set.",
+                    "items": { "type": "string" }
+                }
             },
             "additionalProperties": false
         });
@@ -538,7 +543,7 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
     let report = collect_batch(run, &states, target.min_confidence);
     let BatchReport {
         entries,
-        warnings,
+        warnings: warning_lines,
         done,
         failed,
         not_sent,
@@ -546,10 +551,10 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
     } = report;
     // with_warnings prepends the warnings as text lines, so join them with a
     // trailing newline the way the CLI prints them to stderr.
-    let warnings = if warnings.is_empty() {
+    let warnings = if warning_lines.is_empty() {
         String::new()
     } else {
-        let mut joined = warnings.join("\n");
+        let mut joined = warning_lines.join("\n");
         joined.push('\n');
         joined
     };
@@ -633,11 +638,15 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
             })
         })
         .collect();
+    // The confidence warnings join the structured result so a client sees them
+    // without parsing the text blocks. Empty when no threshold is set.
+    let warnings_json: Vec<Value> = warning_lines.iter().map(|line| json!(line)).collect();
     let structured = json!({
         "results": results,
         "done": done,
         "failed": failed,
-        "not_sent": not_sent
+        "not_sent": not_sent,
+        "warnings": warnings_json
     });
     outcome.structured = Some(structured);
     Ok(outcome)
@@ -1068,7 +1077,7 @@ mod tests {
         assert!(props.contains_key("below_threshold"));
         // The batch schema describes the tallies alongside the per-input rows.
         let batch_props = tools[3]["outputSchema"]["properties"].as_object().unwrap();
-        for name in ["results", "done", "failed", "not_sent"] {
+        for name in ["results", "done", "failed", "not_sent", "warnings"] {
             assert!(batch_props.contains_key(name), "missing '{name}'");
         }
     }

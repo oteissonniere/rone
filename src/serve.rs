@@ -3162,6 +3162,83 @@ mod tests {
             confidence < 0.9,
             "confidence {confidence} should be below threshold"
         );
+        // A confidence below the threshold flags isError, yet the answers still
+        // exist and stay in structuredContent for the client to use.
+        assert_eq!(
+            result["isError"],
+            serde_json::Value::Bool(true),
+            "a below-threshold answer should mark isError"
+        );
+        assert_eq!(
+            structured["answers"].as_object().map(|o| o.len()),
+            Some(2),
+            "structuredContent keeps the answers even when isError is set"
+        );
+
+        // No header: the 2025-03-26 baseline omits the field, text only.
+        let (status, body) = mcp_post_json(&base, None, &request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.unwrap()["result"].get("structuredContent").is_none());
+    }
+
+    /// `tools/call batch` against the in-process mock: `structuredContent` is an
+    /// object (not an array) carrying one row per input plus the tallies and
+    /// the warnings, and it is present even without `json: true`.
+    #[tokio::test]
+    async fn mcp_batch_structured_content_is_an_object_with_tallies() {
+        let port = spawn_mock().await;
+
+        let config = Config {
+            default_profile: Some("mock".into()),
+            profiles: BTreeMap::from([(
+                "mock".to_string(),
+                Profile {
+                    base_url: format!("http://127.0.0.1:{port}/v1"),
+                    model: DEFAULT_MODEL.to_string(),
+                    // No threshold: the warnings array stays empty.
+                    min_confidence: None,
+                    api_key: None,
+                    timeout: Some(5),
+                },
+            )]),
+        };
+        let base = spawn_server(Some(config), vec!["triage".to_string()], None).await;
+
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "batch",
+                "arguments": {
+                    "preset": "triage",
+                    "states": ["I was billed twice.", "My call dropped."]
+                }
+            }
+        });
+        let request = request.to_string();
+
+        // Structured version: an object with one row per input and the tallies.
+        let (status, body) =
+            mcp_post_json_with_version(&base, None, &request, Some("2025-06-18")).await;
+        assert_eq!(status, StatusCode::OK);
+        let result = &body.unwrap()["result"];
+        let structured = &result["structuredContent"];
+        // Not an array: an envelope object, as the MCP spec requires.
+        assert!(
+            structured.is_object(),
+            "structuredContent must be an object"
+        );
+        let rows = structured["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["index"], 1);
+        assert_eq!(rows[1]["index"], 2);
+        assert_eq!(structured["done"], 2);
+        assert_eq!(structured["failed"], 0);
+        assert_eq!(structured["not_sent"], 0);
+        // No threshold set: the warnings array is present but empty.
+        let warnings = structured["warnings"].as_array().unwrap();
+        assert!(warnings.is_empty());
 
         // No header: the 2025-03-26 baseline omits the field, text only.
         let (status, body) = mcp_post_json(&base, None, &request).await;
