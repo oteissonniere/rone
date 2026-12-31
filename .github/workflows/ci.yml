@@ -31,26 +31,21 @@ jobs:
         run: cargo test
 
   console-js:
-    name: embedded console script syntax
+    name: embedded console script (biome + node:test)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      # The web console is one big embedded <script> inside src/serve.rs; a
-      # single stray quote kills the whole script and bricks the UI (issue #23).
-      # Rust cannot run it, so lint it with node --check instead.
-      - name: Extract console script
-        run: |
-          python3 - <<'PY'
-          import re
-          src = open("src/serve.rs", encoding="utf-8").read()
-          m = re.search(r"<script>([\s\S]*?)</script>", src)
-          assert m, "no <script> block found in src/serve.rs"
-          open("console-check.js", "w", encoding="utf-8").write(m.group(1))
-          PY
+      # The web console lives in src/console/*.js and is inlined into a single
+      # <script> at compile time (issue #31), so there is no embedded block to
+      # extract any more. Lint the sources with Biome — a real linter, not just
+      # a syntax check — and unit-test the pure formatting helpers with
+      # node:test. Biome is pinned to 2.6.12 so CI stays reproducible.
+      - name: Lint console script (Biome)
+        run: npx --yes @biomejs/biome@2.6.12 lint src/console/*.js --error-on-warnings
 
-      - name: node --check
-        run: node --check console-check.js
+      - name: Unit-test formatting helpers (node:test)
+        run: node --test src/console/format.test.js
 
   docker:
     name: docker smoke (image + serve + MCP)

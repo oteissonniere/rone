@@ -1,1 +1,2 @@
 *.toml text eol=lf
+src/console/** text eol=lf
