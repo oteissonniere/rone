@@ -192,7 +192,7 @@ function renderProfiles(s) {
   document.getElementById('profiles').innerHTML = html;
 }
 
-// biome-ignore lint/correctness/noUnusedVariables: invoked from an inline onclick handler in index.html, which Biome does not parse.
+// biome-ignore lint/correctness/noUnusedVariables: invoked from an inline onclick handler in the markup app.js generates, which Biome does not parse.
 async function setDefaultProfile(name) {
   const p = STATE.profiles.find(x => x.name === name);
   const body = { name, default: true };
@@ -208,7 +208,7 @@ async function setDefaultProfile(name) {
 // hand, empty fields keep whatever the profile already has.
 let editingProfile = null;
 
-// biome-ignore lint/correctness/noUnusedVariables: invoked from an inline onclick handler in index.html, which Biome does not parse.
+// biome-ignore lint/correctness/noUnusedVariables: invoked from an inline onclick handler in the markup app.js generates, which Biome does not parse.
 function editProfile(name) {
   const p = STATE.profiles.find(x => x.name === name);
   if (!p) return;
@@ -223,7 +223,7 @@ function editProfile(name) {
   el.namedItem('base_url').focus();
 }
 
-// biome-ignore lint/correctness/noUnusedVariables: invoked from an inline onclick handler in index.html, which Biome does not parse.
+// biome-ignore lint/correctness/noUnusedVariables: invoked from an inline onclick handler in the markup app.js generates, which Biome does not parse.
 async function deleteProfile(name) {
   try { await api('/api/profiles/' + encodeURIComponent(name), 'DELETE'); refresh(); } catch (e) { showErr(e.message); }
 }
