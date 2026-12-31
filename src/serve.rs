@@ -603,9 +603,41 @@ fn validate_config(config: &Config) -> Result<()> {
     Config::parse(&content).map(|_| ())
 }
 
+/// Write the config file contents to `path`, creating the file if absent.
+///
+/// On Unix the file is created with mode `0600` and an already-existing file
+/// is tightened to `0600` as well, so a plain-text `api_key` is never left
+/// world-readable. `OpenOptions::mode` only takes effect when the file is
+/// created, hence the explicit `set_permissions` afterwards. Other platforms
+/// keep the default file permissions.
+#[cfg(unix)]
+fn write_config_file(path: &StdPath, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(content.as_bytes())?;
+    // `mode` applies only on create; tighten a file that already existed (an
+    // older rone may have left it world-readable).
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// Write the config file contents to `path` with the platform's default
+/// permissions. See [`write_config_file`] for the Unix `0600` behaviour.
+#[cfg(not(unix))]
+fn write_config_file(path: &StdPath, content: &str) -> std::io::Result<()> {
+    std::fs::write(path, content)
+}
+
 /// Serialize a config to TOML, re-parse it through the standard validation
 /// (`Config::parse`), and write it to `path`, creating parent directories
-/// when needed.
+/// when needed. The file is written with mode `0600` on Unix (see
+/// [`write_config_file`]).
 fn save_config_file(path: &StdPath, config: &Config) -> Result<()> {
     let content = toml::to_string(config).context("failed to serialize config")?;
     Config::parse(&content).with_context(|| "the edited config failed validation")?;
@@ -613,7 +645,8 @@ fn save_config_file(path: &StdPath, config: &Config) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    std::fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))?;
+    write_config_file(path, &content)
+        .with_context(|| format!("failed to write {}", path.display()))?;
     Ok(())
 }
 
@@ -1828,6 +1861,42 @@ mod tests {
         assert!(content.contains(r#"api_key = "env:FOO""#));
         assert_eq!(Config::parse(&content).unwrap(), config);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// A freshly created config file is owner-only (`0600`), so a plain-text
+    /// `api_key` is not world-readable.
+    #[test]
+    #[cfg(unix)]
+    fn config_file_is_written_with_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("cfg-perm-new");
+        let path = dir.join("rone.toml");
+        let mut config = Config::default();
+        upsert_profile(&mut config, &body("prod", true));
+
+        save_config_file(&path, &config).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An already-existing world-readable config file is tightened to `0600`
+    /// on the next write (an older rone may have left it readable).
+    #[test]
+    #[cfg(unix)]
+    fn config_file_tightens_an_existing_world_readable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("cfg-perm-tighten");
+        let path = dir.join("rone.toml");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut config = Config::default();
+        upsert_profile(&mut config, &body("prod", true));
+
+        save_config_file(&path, &config).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
