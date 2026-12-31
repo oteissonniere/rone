@@ -3271,7 +3271,8 @@ mod tests {
     /// A batch with a confidence threshold: each row carries its own
     /// `below_threshold` list, shaped like `ask` returns, and together the rows'
     /// lists account for every warning line. The mock's noul answer is always
-    /// below 0.95, so the warnings are never empty here.
+    /// below 0.95, so the warnings are never empty here. With no failure, the
+    /// low confidence alone still flags `isError`, exactly like `ask`.
     #[tokio::test]
     async fn mcp_batch_structured_content_flags_below_threshold_per_entry() {
         let port = spawn_mock().await;
@@ -3310,7 +3311,16 @@ mod tests {
         let (status, body) =
             mcp_post_json_with_version(&base, None, &request, Some("2025-06-18")).await;
         assert_eq!(status, StatusCode::OK);
-        let structured = &body.unwrap()["result"]["structuredContent"];
+        let result = &body.unwrap()["result"];
+        // A below-threshold answer flags isError even when nothing fails,
+        // exactly like ask. This batch has no failure, so the flag can only
+        // come from the low confidence.
+        assert_eq!(
+            result["isError"],
+            serde_json::Value::Bool(true),
+            "a below-threshold answer should mark isError"
+        );
+        let structured = &result["structuredContent"];
 
         // A threshold is set, so the warnings are present and non-empty.
         let warnings = structured["warnings"].as_array().unwrap();
