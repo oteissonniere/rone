@@ -706,7 +706,7 @@ mod tests {
         }
     }
 
-    /// One noul question, enough for a request to build.
+    /// A key the server quotes back in its error is redacted to `***`.
     #[tokio::test]
     async fn run_request_redacts_the_key_a_server_echoes_back() {
         // Some endpoints reject a key by quoting it ("Incorrect API key
