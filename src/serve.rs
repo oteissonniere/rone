@@ -418,6 +418,8 @@ struct PresetBody {
 /// Omitted fields keep the existing profile's values (built-in defaults for a
 /// new profile); `min_confidence` and `timeout` can be cleared with an
 /// explicit `null`; `default: true` also makes this profile the default one.
+/// A `base_url` different from the stored one erases the stored API key unless
+/// a new `api_key` is supplied; an unchanged or omitted `base_url` keeps it.
 #[derive(Deserialize)]
 struct ProfileBody {
     name: String,
@@ -462,12 +464,31 @@ fn valid_profile_name(name: &str) -> Result<()> {
 
 /// Insert or replace one profile in a config; `default: true` also makes it
 /// the default profile. Fields omitted from the body keep the existing
-/// profile's values (an API key can thus never be wiped by the console),
-/// falling back to the built-in defaults when there is nothing to keep.
-/// `min_confidence` and `timeout` are cleared by an explicit `null`.
-fn upsert_profile(config: &mut Config, body: &ProfileBody) -> Profile {
+/// profile's values, falling back to the built-in defaults when there is
+/// nothing to keep. `min_confidence` and `timeout` are cleared by an explicit
+/// `null`.
+///
+/// The stored API key belongs to the `base_url` it was saved with. Giving a
+/// `base_url` that differs from the stored one erases the key unless the body
+/// carries a new one, so a key is never sent to a server it was not meant for.
+/// Keeping the same `base_url`, or omitting it, keeps the key. Returns the
+/// stored profile and whether a previously stored key was erased.
+fn upsert_profile(config: &mut Config, body: &ProfileBody) -> (Profile, bool) {
     use rone::config::{DEFAULT_BASE_URL, DEFAULT_MODEL};
     let existing = config.profiles.get(&body.name);
+    let existing_key = existing.and_then(|p| p.api_key.as_ref().cloned());
+    // The base_url changed only when the body gives one that differs from the
+    // stored profile's. An omitted base_url, or the same one, changes nothing.
+    let base_url_changed = match (&body.base_url, existing) {
+        (Some(given), Some(prev)) => given != &prev.base_url,
+        _ => false,
+    };
+    let api_key_erased = base_url_changed && body.api_key.is_none() && existing_key.is_some();
+    let api_key = match body.api_key.clone() {
+        Some(key) => Some(key),
+        None if base_url_changed => None,
+        None => existing_key,
+    };
     let profile = Profile {
         base_url: body
             .base_url
@@ -483,10 +504,7 @@ fn upsert_profile(config: &mut Config, body: &ProfileBody) -> Profile {
             Some(given) => given,
             None => existing.and_then(|p| p.min_confidence),
         },
-        api_key: body
-            .api_key
-            .clone()
-            .or_else(|| existing.and_then(|p| p.api_key.as_ref().cloned())),
+        api_key,
         timeout: match body.timeout {
             Some(given) => given,
             None => existing.and_then(|p| p.timeout),
@@ -496,7 +514,7 @@ fn upsert_profile(config: &mut Config, body: &ProfileBody) -> Profile {
     if body.default {
         config.default_profile = Some(body.name.clone());
     }
-    profile
+    (profile, api_key_erased)
 }
 
 /// Remove one profile from a config; when it is the default, `default_profile`
@@ -884,7 +902,9 @@ async fn api_delete_preset(
 /// configuration, never versioned files. Returns 400 for an invalid name, a
 /// malformed `env:` api_key reference, or values that fail config validation,
 /// 409 when another config file is in effect (the write would be invisible),
-/// 500 for I/O errors. (token-checked when required)
+/// 500 for I/O errors. The response reports `api_key_erased` when a stored key
+/// was dropped because the `base_url` moved to another server. (token-checked
+/// when required)
 async fn api_upsert_profile(
     State(app): State<AppState>,
     _auth: BearerAuth,
@@ -903,14 +923,20 @@ async fn api_upsert_profile(
     {
         return error_response(StatusCode::BAD_REQUEST, &format!("{err:#}"));
     }
+    let mut key_erased = false;
     let result = edit_user_config(&app, |config| {
-        upsert_profile(config, &body);
+        let (_, erased) = upsert_profile(config, &body);
+        key_erased = erased;
         Ok(())
     });
     match result {
         Ok(()) => (
             StatusCode::OK,
-            Json(json!({ "name": body.name, "saved": true })),
+            Json(json!({
+                "name": body.name,
+                "saved": true,
+                "api_key_erased": key_erased
+            })),
         ),
         Err((status, message)) => error_response(status, &message),
     }
@@ -1645,7 +1671,19 @@ mod tests {
     /// it is never stored; the error names the problem without echoing it.
     #[tokio::test]
     async fn api_upsert_profile_refuses_a_secret_pasted_after_env() {
-        let app = app_state(None, Vec::new());
+        // Point the effective config at a temporary path that does not exist:
+        // if the `env:` guard below ever stopped firing, check_profile_write
+        // would answer 409 before any write, so the test fails without ever
+        // touching the real user config file.
+        let app = AppState {
+            snap: Arc::new(Mutex::new(Snapshot {
+                config: None,
+                presets: Vec::new(),
+            })),
+            auth_required: false,
+            token: None,
+            config_path: Some(temp_dir("env-guard").join("rone.toml")),
+        };
         let body: ProfileBody =
             serde_json::from_str(r#"{"name":"leak","api_key":"env:sk-secret-value"}"#).unwrap();
         let (status, payload) = api_upsert_profile(
@@ -1845,6 +1883,83 @@ mod tests {
         assert_eq!(prod.timeout, None);
         assert_eq!(prod.api_key.as_deref(), Some("env:FOO"));
         assert_eq!(prod.model, "m2");
+    }
+
+    /// A `base_url` identical to the stored one keeps the key and erases
+    /// nothing — this is what the console's "default" button resends.
+    #[test]
+    fn upsert_profile_keeps_key_when_base_url_is_unchanged() {
+        let mut config = Config::default();
+        let seed: ProfileBody = serde_json::from_str(
+            r#"{"name":"work","base_url":"https://a.example","api_key":"env:KEY"}"#,
+        )
+        .unwrap();
+        let (_, erased) = upsert_profile(&mut config, &seed);
+        assert!(!erased);
+
+        // Same base_url, no key in the body: keep, nothing erased.
+        let same: ProfileBody =
+            serde_json::from_str(r#"{"name":"work","base_url":"https://a.example"}"#).unwrap();
+        let (_, erased) = upsert_profile(&mut config, &same);
+        assert!(!erased);
+        assert_eq!(config.profiles["work"].api_key.as_deref(), Some("env:KEY"));
+    }
+
+    /// An omitted `base_url` keeps the key and erases nothing.
+    #[test]
+    fn upsert_profile_keeps_key_when_base_url_is_omitted() {
+        let mut config = Config::default();
+        let seed: ProfileBody = serde_json::from_str(
+            r#"{"name":"work","base_url":"https://a.example","api_key":"env:KEY"}"#,
+        )
+        .unwrap();
+        upsert_profile(&mut config, &seed);
+
+        let omit: ProfileBody = serde_json::from_str(r#"{"name":"work"}"#).unwrap();
+        let (_, erased) = upsert_profile(&mut config, &omit);
+        assert!(!erased);
+        assert_eq!(config.profiles["work"].base_url, "https://a.example");
+        assert_eq!(config.profiles["work"].api_key.as_deref(), Some("env:KEY"));
+    }
+
+    /// A `base_url` that moves erases the stored key when the body carries no
+    /// new one, and reports the erasure.
+    #[test]
+    fn upsert_profile_erases_key_when_base_url_moves_without_a_new_key() {
+        let mut config = Config::default();
+        let seed: ProfileBody = serde_json::from_str(
+            r#"{"name":"work","base_url":"https://a.example","api_key":"env:KEY"}"#,
+        )
+        .unwrap();
+        upsert_profile(&mut config, &seed);
+
+        let moved: ProfileBody =
+            serde_json::from_str(r#"{"name":"work","base_url":"https://b.example"}"#).unwrap();
+        let (profile, erased) = upsert_profile(&mut config, &moved);
+        assert!(erased);
+        assert_eq!(profile.base_url, "https://b.example");
+        assert_eq!(config.profiles["work"].api_key, None);
+    }
+
+    /// A `base_url` that moves with a new key stores that key and erases
+    /// nothing.
+    #[test]
+    fn upsert_profile_saves_new_key_when_base_url_moves_with_a_key() {
+        let mut config = Config::default();
+        let seed: ProfileBody = serde_json::from_str(
+            r#"{"name":"work","base_url":"https://a.example","api_key":"env:KEY"}"#,
+        )
+        .unwrap();
+        upsert_profile(&mut config, &seed);
+
+        let moved: ProfileBody = serde_json::from_str(
+            r#"{"name":"work","base_url":"https://b.example","api_key":"env:NEW"}"#,
+        )
+        .unwrap();
+        let (_, erased) = upsert_profile(&mut config, &moved);
+        assert!(!erased);
+        assert_eq!(config.profiles["work"].base_url, "https://b.example");
+        assert_eq!(config.profiles["work"].api_key.as_deref(), Some("env:NEW"));
     }
 
     /// The Test Lab substitutes `{{name}}` placeholders like `--var` does.

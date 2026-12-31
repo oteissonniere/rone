@@ -50,7 +50,7 @@ __RONE_CSS__
   <label><span>api_key</span> <input name="api_key" placeholder="env:VAR or plain" data-i18n-placeholder="api_key_placeholder"></label>
   <button type="submit" data-i18n="profile_submit">Add / update</button>
 </form>
-<p class="muted" data-i18n="profiles_hint">Writes go to ~/.config/rone/rone.toml — omitted fields keep their existing value (the API key is never erased). For api_key, prefer env:VAR (e.g. env:RONE_API_KEY) so the key is read from the environment instead of stored in plain text. Use ✎ to load a profile into the form; emptying min_confidence or timeout then clears it.</p>
+<p class="muted" data-i18n="profiles_hint">Writes go to ~/.config/rone/rone.toml — omitted fields keep their existing value. A base_url different from the stored one erases the API key unless you enter a new one; the same or an omitted base_url keeps it. For api_key, prefer env:VAR (e.g. env:RONE_API_KEY) so the key is read from the environment instead of stored in plain text. Use ✎ to load a profile into the form; emptying min_confidence or timeout then clears it.</p>
 </section>
 
 <section>
