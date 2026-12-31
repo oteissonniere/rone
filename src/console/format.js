@@ -31,6 +31,7 @@ function levelLabel(key, levels, id) {
 // shows its level label, choice its picked option, noul its yes/no verdict with
 // verdict confidence, prob its percentage. Every user-facing value is escaped,
 // so a hostile id, choice, level or instruction cannot inject markup.
+// biome-ignore lint/correctness/noUnusedVariables: called from app.js; both files are inlined into the same page script.
 function formatAnswerRow(id, a, ctx) {
   const t = ctx.t;
   const conf = answerConfidence(a);
