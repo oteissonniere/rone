@@ -42,7 +42,7 @@ use axum::{
     Router,
     extract::{Path, Request, State},
     http::{
-        HeaderMap, StatusCode,
+        HeaderMap, HeaderName, StatusCode,
         header::{ALLOW, CONTENT_TYPE, HOST, ORIGIN, SET_COOKIE},
         request::Parts,
     },
@@ -1494,6 +1494,34 @@ async fn api_logout() -> (StatusCode, HeaderMap, Json<Value>) {
     (StatusCode::OK, headers, Json(json!({ "ok": true })))
 }
 
+/// The header a Streamable HTTP client sends to state its MCP protocol version.
+const MCP_PROTOCOL_VERSION: HeaderName = HeaderName::from_static("mcp-protocol-version");
+
+/// Resolve the protocol version for one JSON-RPC message.
+///
+/// `initialize` carries the version in its body, so the header is not
+/// consulted; the server answers with its own version there. Otherwise the
+/// `MCP-Protocol-Version` header decides: absent means the 2025-03-26 baseline
+/// (text only), and a version this server does not support is an error the
+/// caller turns into a `400`.
+///
+/// Resolving a single message (rather than a whole batch) lets a batch mix an
+/// `initialize` with other calls without the `initialize` forcing the version
+/// on the rest of the batch.
+fn mcp_message_version(headers: &HeaderMap, message: &Value) -> Result<String, String> {
+    if message.get("method").and_then(Value::as_str) == Some("initialize") {
+        return Ok(mcp::PROTOCOL_VERSION.to_string());
+    }
+    match headers
+        .get(MCP_PROTOCOL_VERSION)
+        .and_then(|header| header.to_str().ok())
+    {
+        None => Ok(mcp::DEFAULT_HEADER_VERSION.to_string()),
+        Some(version) if mcp::supports_version(version) => Ok(version.to_string()),
+        Some(version) => Err(format!("Unsupported MCP-Protocol-Version: {version}")),
+    }
+}
+
 /// `POST /mcp`: the MCP server over Streamable HTTP.
 ///
 /// One JSON-RPC message (or a batch, kept for 2024-11-05 clients) per request,
@@ -1502,6 +1530,13 @@ async fn api_logout() -> (StatusCode, HeaderMap, Json<Value>) {
 /// is not valid JSON gets `400` with a `-32700` parse error. The server is
 /// stateless — no `Mcp-Session-Id` is issued, which the spec allows — so no
 /// session state is kept between requests.
+///
+/// The protocol version comes from the `MCP-Protocol-Version` header (an
+/// `initialize` request carries it in its body instead). Absent, it defaults to
+/// the 2025-03-26 baseline; a version this server does not support gets `400`
+/// with a `-32600` error. Each message in a batch resolves its own version, so
+/// an `initialize` beside an `ask` does not force the `ask` onto the structured
+/// version. See [`mcp_message_version`].
 async fn mcp_post(
     State(app): State<AppState>,
     _auth: BearerAuth,
@@ -1549,12 +1584,38 @@ async fn mcp_post(
         }
     };
 
-    // JSON-RPC batch: answer the requests, drop the notifications, and report
-    // `202` when nothing in the batch expects a response.
+    // The protocol version decides whether `outputSchema` and
+    // `structuredContent` are sent. Each message resolves its own version: an
+    // `initialize` pins it from its body, the others read the
+    // `MCP-Protocol-Version` header, and an unsupported version is a `-32600`
+    // error rather than a silent fallback. Resolving per message keeps an
+    // `initialize` beside an `ask` from forcing the `ask` onto the structured
+    // version.
     if let Some(items) = value.as_array() {
-        let mut responses = Vec::new();
+        // Resolve every message's version first, so an unsupported header fails
+        // the whole batch before any tool runs.
+        let mut prepared: Vec<(&Value, String)> = Vec::with_capacity(items.len());
         for item in items {
-            if let Some(resp) = mcp::handle(&item.to_string(), config.as_ref()).await {
+            match mcp_message_version(&headers, item) {
+                Ok(version) => prepared.push((item, version)),
+                Err(message) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": { "code": -32600, "message": message },
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        // JSON-RPC batch: answer the requests, drop the notifications, and
+        // report `202` when nothing in the batch expects a response.
+        let mut responses = Vec::new();
+        for (item, version) in prepared {
+            if let Some(resp) = mcp::handle(&item.to_string(), config.as_ref(), &version).await {
                 responses.push(resp);
             }
         }
@@ -1564,7 +1625,22 @@ async fn mcp_post(
         return Json(Value::Array(responses)).into_response();
     }
 
-    match mcp::handle(&body, config.as_ref()).await {
+    let version = match mcp_message_version(&headers, &value) {
+        Ok(version) => version,
+        Err(message) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": message },
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    match mcp::handle(&body, config.as_ref(), &version).await {
         Some(resp) => Json(resp).into_response(),
         // `handle` returns None only for notifications (no `id`), which the
         // spec answers with 202 and no body.
@@ -2467,11 +2543,25 @@ mod tests {
         token: Option<&str>,
         body: &str,
     ) -> (StatusCode, Option<Value>) {
+        mcp_post_json_with_version(base, token, body, None).await
+    }
+
+    /// Like [`mcp_post_json`], but sends the `MCP-Protocol-Version` header when
+    /// `version` is `Some`, so a test can pin the protocol version.
+    async fn mcp_post_json_with_version(
+        base: &str,
+        token: Option<&str>,
+        body: &str,
+        version: Option<&str>,
+    ) -> (StatusCode, Option<Value>) {
         let client = reqwest::Client::new();
         let mut request = client
             .post(format!("{base}/mcp"))
             .header("content-type", "application/json")
             .body(body.to_string());
+        if let Some(version) = version {
+            request = request.header("mcp-protocol-version", version);
+        }
         if let Some(token) = token {
             request = request.bearer_auth(token);
         }
@@ -2956,5 +3046,388 @@ mod tests {
         assert!(text.contains("sales"));
         assert!(text.contains("97.70%"));
         assert!(text.contains("76.10%"));
+    }
+
+    /// With no `MCP-Protocol-Version` header the request is the 2025-03-26
+    /// baseline: text only, so `tools/list` carries no `outputSchema`.
+    #[tokio::test]
+    async fn mcp_tools_list_without_header_has_no_output_schema() {
+        let base = spawn_server(None, vec!["triage".to_string()], None).await;
+        let (status, body) = mcp_post_json(
+            &base,
+            None,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let tools = body.unwrap()["result"]["tools"]
+            .as_array()
+            .cloned()
+            .unwrap();
+        for tool in &tools {
+            assert!(tool.get("outputSchema").is_none());
+        }
+    }
+
+    /// The `MCP-Protocol-Version: 2025-06-18` header turns on structured
+    /// output: `ask` and `batch` advertise an `outputSchema`, the `list_*`
+    /// tools do not.
+    #[tokio::test]
+    async fn mcp_tools_list_with_structured_header_has_output_schema() {
+        let base = spawn_server(None, vec!["triage".to_string()], None).await;
+        let (status, body) = mcp_post_json_with_version(
+            &base,
+            None,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            Some("2025-06-18"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let tools = body.unwrap()["result"]["tools"]
+            .as_array()
+            .cloned()
+            .unwrap();
+        assert!(tools[2].get("outputSchema").is_some());
+        assert!(tools[3].get("outputSchema").is_some());
+        assert!(tools[0].get("outputSchema").is_none());
+        assert!(tools[1].get("outputSchema").is_none());
+    }
+
+    /// A header naming a version this server does not support is refused with
+    /// `400` and a `-32600` error, not silently downgraded.
+    #[tokio::test]
+    async fn mcp_unsupported_protocol_header_gets_400() {
+        let base = spawn_server(None, vec!["triage".to_string()], None).await;
+        let (status, body) = mcp_post_json_with_version(
+            &base,
+            None,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            Some("1999-01-01"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let body = body.unwrap();
+        assert_eq!(body["id"], Value::Null);
+        assert_eq!(body["error"]["code"], -32600);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Unsupported MCP-Protocol-Version:")
+        );
+    }
+
+    /// `initialize` carries its version in the body, so an unsupported header
+    /// is not consulted: the request still succeeds.
+    #[tokio::test]
+    async fn mcp_initialize_ignores_an_unsupported_header() {
+        let base = spawn_server(None, vec!["triage".to_string()], None).await;
+        let (status, body) = mcp_post_json_with_version(
+            &base,
+            None,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            Some("1999-01-01"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.unwrap()["result"]["protocolVersion"], "2025-06-18");
+    }
+
+    /// `tools/call ask` against the mock on the structured version: the text
+    /// blocks are unchanged and `structuredContent` carries the answers and the
+    /// below-threshold id. Without the header, the field is absent.
+    #[tokio::test]
+    async fn mcp_ask_structured_content_against_mock() {
+        let port = spawn_mock().await;
+        let config = Config {
+            default_profile: Some("mock".into()),
+            profiles: BTreeMap::from([(
+                "mock".to_string(),
+                Profile {
+                    base_url: format!("http://127.0.0.1:{port}/v1"),
+                    model: DEFAULT_MODEL.to_string(),
+                    min_confidence: Some(0.9),
+                    api_key: None,
+                    timeout: Some(5),
+                },
+            )]),
+        };
+        let base = spawn_server(Some(config), vec!["triage".to_string()], None).await;
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "ask",
+                "arguments": { "preset": "triage", "state": TEST_STATE, "profile": "mock" }
+            }
+        });
+        let request = request.to_string();
+
+        // Structured version: the field is present with the answers and the
+        // below-threshold id.
+        let (status, body) =
+            mcp_post_json_with_version(&base, None, &request, Some("2025-06-18")).await;
+        assert_eq!(status, StatusCode::OK);
+        let result = &body.unwrap()["result"];
+        let structured = &result["structuredContent"];
+        let answers = structured["answers"].as_object().unwrap();
+        let keys: Vec<&str> = answers.keys().map(String::as_str).collect();
+        // The triage preset asks two questions: department (choice) and
+        // needs_human (noul).
+        assert_eq!(keys, vec!["department", "needs_human"]);
+        let below = structured["below_threshold"].as_array().unwrap();
+        assert_eq!(below.len(), 1);
+        assert_eq!(below[0]["id"], "needs_human");
+        let confidence = below[0]["confidence"].as_f64().unwrap();
+        assert!(
+            confidence < 0.9,
+            "confidence {confidence} should be below threshold"
+        );
+        // A confidence below the threshold flags isError, yet the answers still
+        // exist and stay in structuredContent for the client to use.
+        assert_eq!(
+            result["isError"],
+            serde_json::Value::Bool(true),
+            "a below-threshold answer should mark isError"
+        );
+        assert_eq!(
+            structured["answers"].as_object().map(|o| o.len()),
+            Some(2),
+            "structuredContent keeps the answers even when isError is set"
+        );
+
+        // No header: the 2025-03-26 baseline omits the field, text only.
+        let (status, body) = mcp_post_json(&base, None, &request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.unwrap()["result"].get("structuredContent").is_none());
+    }
+
+    /// `tools/call batch` against the in-process mock: `structuredContent` is an
+    /// object (not an array) carrying one row per input plus the tallies and
+    /// the warnings, and it is present even without `json: true`.
+    #[tokio::test]
+    async fn mcp_batch_structured_content_is_an_object_with_tallies() {
+        let port = spawn_mock().await;
+
+        let config = Config {
+            default_profile: Some("mock".into()),
+            profiles: BTreeMap::from([(
+                "mock".to_string(),
+                Profile {
+                    base_url: format!("http://127.0.0.1:{port}/v1"),
+                    model: DEFAULT_MODEL.to_string(),
+                    // No threshold: the warnings array stays empty.
+                    min_confidence: None,
+                    api_key: None,
+                    timeout: Some(5),
+                },
+            )]),
+        };
+        let base = spawn_server(Some(config), vec!["triage".to_string()], None).await;
+
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "batch",
+                "arguments": {
+                    "preset": "triage",
+                    "states": ["I was billed twice.", "My call dropped."]
+                }
+            }
+        });
+        let request = request.to_string();
+
+        // Structured version: an object with one row per input and the tallies.
+        let (status, body) =
+            mcp_post_json_with_version(&base, None, &request, Some("2025-06-18")).await;
+        assert_eq!(status, StatusCode::OK);
+        let result = &body.unwrap()["result"];
+        let structured = &result["structuredContent"];
+        // Not an array: an envelope object, as the MCP spec requires.
+        assert!(
+            structured.is_object(),
+            "structuredContent must be an object"
+        );
+        let rows = structured["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["index"], 1);
+        assert_eq!(rows[1]["index"], 2);
+        assert_eq!(structured["done"], 2);
+        assert_eq!(structured["failed"], 0);
+        assert_eq!(structured["not_sent"], 0);
+        // No threshold set: the warnings array is present but empty.
+        let warnings = structured["warnings"].as_array().unwrap();
+        assert!(warnings.is_empty());
+
+        // No header: the 2025-03-26 baseline omits the field, text only.
+        let (status, body) = mcp_post_json(&base, None, &request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.unwrap()["result"].get("structuredContent").is_none());
+    }
+
+    /// A batch with a confidence threshold: each row carries its own
+    /// `below_threshold` list, shaped like `ask` returns, and together the rows'
+    /// lists account for every warning line. The mock's noul answer is always
+    /// below 0.95, so the warnings are never empty here. With no failure, the
+    /// low confidence alone still flags `isError`, exactly like `ask`.
+    #[tokio::test]
+    async fn mcp_batch_structured_content_flags_below_threshold_per_entry() {
+        let port = spawn_mock().await;
+
+        let config = Config {
+            default_profile: Some("mock".into()),
+            profiles: BTreeMap::from([(
+                "mock".to_string(),
+                Profile {
+                    base_url: format!("http://127.0.0.1:{port}/v1"),
+                    model: DEFAULT_MODEL.to_string(),
+                    // The noul answer is always below 0.95 with the mock, so
+                    // every input has at least one below-threshold answer.
+                    min_confidence: Some(0.95),
+                    api_key: None,
+                    timeout: Some(5),
+                },
+            )]),
+        };
+        let base = spawn_server(Some(config), vec!["triage".to_string()], None).await;
+
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "batch",
+                "arguments": {
+                    "preset": "triage",
+                    "states": ["I was billed twice.", "My call dropped."]
+                }
+            }
+        });
+        let request = request.to_string();
+
+        let (status, body) =
+            mcp_post_json_with_version(&base, None, &request, Some("2025-06-18")).await;
+        assert_eq!(status, StatusCode::OK);
+        let result = &body.unwrap()["result"];
+        // A below-threshold answer flags isError even when nothing fails,
+        // exactly like ask. This batch has no failure, so the flag can only
+        // come from the low confidence.
+        assert_eq!(
+            result["isError"],
+            serde_json::Value::Bool(true),
+            "a below-threshold answer should mark isError"
+        );
+        let structured = &result["structuredContent"];
+
+        // A threshold is set, so the warnings are present and non-empty.
+        let warnings = structured["warnings"].as_array().unwrap();
+        assert!(
+            !warnings.is_empty(),
+            "the noul answer is always below 0.95, so a warning is expected"
+        );
+
+        let rows = structured["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+
+        // Each row's below_threshold counts its flagged answers; together they
+        // account for every warning line, so the two views cannot drift apart.
+        let flagged: usize = rows
+            .iter()
+            .map(|row| row["below_threshold"].as_array().unwrap().len())
+            .sum();
+        assert_eq!(
+            flagged,
+            warnings.len(),
+            "per-entry below_threshold must match the warnings"
+        );
+
+        // Every flagged entry carries an id and a confidence, and the mock's
+        // noul answer (needs_human) is flagged on each input.
+        for row in rows {
+            let below = row["below_threshold"].as_array().unwrap();
+            for entry in below {
+                assert!(entry["id"].is_string(), "each flagged entry has an id");
+                assert!(
+                    entry.get("confidence").is_some(),
+                    "each flagged entry carries a confidence"
+                );
+            }
+            assert!(
+                below
+                    .iter()
+                    .any(|entry| entry["id"].as_str() == Some("needs_human")),
+                "the noul answer is always below the threshold"
+            );
+        }
+    }
+
+    /// A batch mixing `initialize` and `ask`: the `initialize` settles the
+    /// version from its body, but an `ask` beside it follows the
+    /// `MCP-Protocol-Version` header, not the batch's `initialize`. With a
+    /// 2025-03-26 header the `ask` stays on the text-only baseline.
+    #[tokio::test]
+    async fn mcp_batch_with_initialize_does_not_upgrade_the_ask() {
+        let port = spawn_mock().await;
+
+        let config = Config {
+            default_profile: Some("mock".into()),
+            profiles: BTreeMap::from([(
+                "mock".to_string(),
+                Profile {
+                    base_url: format!("http://127.0.0.1:{port}/v1"),
+                    model: DEFAULT_MODEL.to_string(),
+                    min_confidence: None,
+                    api_key: None,
+                    timeout: Some(5),
+                },
+            )]),
+        };
+        let base = spawn_server(Some(config), vec!["triage".to_string()], None).await;
+
+        // An `initialize` in 2025-03-26 beside an `ask`, sent with a matching
+        // 2025-03-26 header: the `ask` must stay on the text-only baseline.
+        let body = serde_json::json!([
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "ask",
+                    "arguments": { "preset": "triage", "state": TEST_STATE }
+                }
+            },
+        ]);
+        let (status, body) =
+            mcp_post_json_with_version(&base, None, &body.to_string(), Some("2025-03-26")).await;
+        assert_eq!(status, StatusCode::OK);
+        let items = body.unwrap().as_array().cloned().unwrap();
+
+        // The initialize answers with the version its body asked for.
+        let initialize = items
+            .iter()
+            .find(|item| item["id"] == 1)
+            .expect("initialize response");
+        assert_eq!(initialize["result"]["protocolVersion"], "2025-03-26");
+
+        // The ask follows the header (2025-03-26), not the batch's initialize:
+        // no structuredContent. The old code pinned the whole batch to
+        // 2025-06-18 and would have added one here.
+        let ask = items
+            .iter()
+            .find(|item| item["id"] == 2)
+            .expect("ask response");
+        assert!(
+            ask["result"].get("structuredContent").is_none(),
+            "the ask must follow the header version, not the batch's initialize"
+        );
     }
 }

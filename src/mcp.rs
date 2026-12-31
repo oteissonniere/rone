@@ -16,14 +16,31 @@ use serde_json::{Value, json};
 use crate::client::{BatchReport, RunAllOpts, collect_batch, run_all, run_preset};
 use rone::config::{Config, profile_from_env, render_profiles, resolve_target, single_profile};
 use rone::{
-    BatchEntry, Preset, color::ColorMode, list_presets, load_preset_list, render_answers,
-    render_batch, validate,
+    BatchEntry, Preset, below_threshold, color::ColorMode, list_presets, load_preset_list,
+    render_answers, render_batch, validate,
 };
 
 /// Protocol versions this server understands, newest first.
 const SUPPORTED_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 /// Version we report when the client asks for one we do not support.
-const PROTOCOL_VERSION: &str = "2025-06-18";
+pub(crate) const PROTOCOL_VERSION: &str = "2025-06-18";
+/// The only version that carries structured output: `outputSchema` on the
+/// tools and `structuredContent` on their results. Older versions get the
+/// text blocks alone.
+const STRUCTURED_VERSION: &str = "2025-06-18";
+/// Version assumed for a Streamable HTTP request that carries no
+/// `MCP-Protocol-Version` header: the 2025-03-26 baseline, so text only.
+pub(crate) const DEFAULT_HEADER_VERSION: &str = "2025-03-26";
+
+/// Whether the protocol version carries structured output.
+pub(crate) fn has_structured_output(version: &str) -> bool {
+    version == STRUCTURED_VERSION
+}
+
+/// Whether this server understands the given protocol version.
+pub(crate) fn supports_version(version: &str) -> bool {
+    SUPPORTED_VERSIONS.contains(&version)
+}
 
 /// The text an MCP tool produced, plus whether it should be flagged as an error.
 struct ToolOutcome {
@@ -34,6 +51,11 @@ struct ToolOutcome {
     /// Text returned as a second content block, after `text`. Carries the
     /// below-threshold warnings in JSON mode, so `text` stays valid JSON.
     notes: Option<String>,
+    /// The structured result for `structuredContent`, set only when the call
+    /// succeeded and the protocol version carries structured output. `None` on
+    /// errors and for the tools without a structured shape (`list_*`), so the
+    /// field is omitted rather than sent empty.
+    structured: Option<Value>,
 }
 
 impl ToolOutcome {
@@ -43,6 +65,7 @@ impl ToolOutcome {
             text,
             below: true,
             notes: None,
+            structured: None,
         }
     }
 }
@@ -55,6 +78,7 @@ fn with_warnings(text: String, warnings: String, as_json: bool) -> ToolOutcome {
             text,
             below: false,
             notes: None,
+            structured: None,
         };
     }
     if as_json {
@@ -62,12 +86,14 @@ fn with_warnings(text: String, warnings: String, as_json: bool) -> ToolOutcome {
             text,
             below: true,
             notes: Some(warnings),
+            structured: None,
         }
     } else {
         ToolOutcome {
             text: format!("{warnings}{text}"),
             below: true,
             notes: None,
+            structured: None,
         }
     }
 }
@@ -98,10 +124,22 @@ pub async fn run(config: Option<&Config>) -> Result<()> {
     eprintln!("rone: MCP server running on stdio");
     let mut reader = BufReader::new(std::io::stdin()).lines();
     let mut out = std::io::stdout();
+    // The negotiated protocol version, starting on the newest one; an
+    // `initialize` result pins it for the rest of the session.
+    let mut version = PROTOCOL_VERSION.to_string();
     loop {
         match reader.next() {
             Some(Ok(line)) => {
-                if let Some(resp) = handle(&line, config).await {
+                if let Some(resp) = handle(&line, config, &version).await {
+                    // An `initialize` answer carries the version the server
+                    // settled on; remember it for the following calls.
+                    if let Some(pinned) = resp
+                        .get("result")
+                        .and_then(|result| result.get("protocolVersion"))
+                        .and_then(Value::as_str)
+                    {
+                        version = pinned.to_string();
+                    }
                     writeln!(out, "{resp}")?;
                     out.flush()?;
                 }
@@ -117,8 +155,11 @@ pub async fn run(config: Option<&Config>) -> Result<()> {
 /// notifications (which expect no response).
 ///
 /// Shared by the stdio loop ([`run`]) and the HTTP endpoint in `serve.rs`, so
-/// both transports answer identically.
-pub(crate) async fn handle(msg: &str, config: Option<&Config>) -> Option<Value> {
+/// both transports answer identically. `version` is the protocol version in
+/// force for this call: the stdio loop remembers what `initialize` settled
+/// on, and the HTTP endpoint reads the `MCP-Protocol-Version` header. It
+/// decides whether `outputSchema` and `structuredContent` are sent.
+pub(crate) async fn handle(msg: &str, config: Option<&Config>, version: &str) -> Option<Value> {
     let value: Value = match serde_json::from_str(msg) {
         Ok(v) => v,
         Err(e) => {
@@ -146,8 +187,8 @@ pub(crate) async fn handle(msg: &str, config: Option<&Config>) -> Option<Value> 
     let result: Result<Value, (i64, String)> = match method {
         "initialize" => Ok(initialize_result(&params)),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(tools_list()),
-        "tools/call" => Ok(call_tool(&params, config).await),
+        "tools/list" => Ok(tools_list(version)),
+        "tools/call" => Ok(call_tool(&params, config, version).await),
         other => Err((-32601, format!("Method not found: {other}"))),
     };
 
@@ -184,8 +225,9 @@ fn initialize_result(params: &Value) -> Value {
     })
 }
 
-/// The `tools/list` result.
-fn tools_list() -> Value {
+/// The `tools/list` result. On the structured version, `ask` and `batch` also
+/// advertise an `outputSchema` describing their `structuredContent`.
+fn tools_list(version: &str) -> Value {
     let common = json!({
         "vars": {
             "type": "object",
@@ -214,7 +256,7 @@ fn tools_list() -> Value {
             "description": "Return machine-readable JSON instead of a table."
         }
     });
-    json!({
+    let mut result = json!({
         "tools": [
             {
                 "name": "list_presets",
@@ -269,11 +311,95 @@ fn tools_list() -> Value {
                 }
             }
         ]
-    })
+    });
+    // Structured output: `ask` and `batch` describe their `structuredContent`.
+    // The server always sends every declared field, so each object lists its
+    // fields as `required` (nested objects included) and allows no extra one:
+    // a typed client can then rely on the shape instead of guarding each field.
+    if has_structured_output(version) {
+        let tools = result["tools"].as_array_mut().expect("tools is an array");
+        tools[2]["outputSchema"] = json!({
+            "type": "object",
+            "properties": {
+                "answers": {
+                    "type": "object",
+                    "description": "The answers extracted from the response, keyed by answer id."
+                },
+                "below_threshold": {
+                    "type": "array",
+                    "description": "Answers below the configured confidence threshold, in answer order. Empty when no threshold is set.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "The answer id." },
+                            "confidence": {
+                                "type": ["number", "null"],
+                                "description": "The confidence, or null when none was reported."
+                            }
+                        },
+                        "required": ["id", "confidence"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["answers", "below_threshold"],
+            "additionalProperties": false
+        });
+        tools[3]["outputSchema"] = json!({
+            "type": "object",
+            "properties": {
+                "results": {
+                    "type": "array",
+                    "description": "One entry per input, in input order, each carrying its original number.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "index": { "type": "integer", "description": "The input's 1-based number in the batch." },
+                            "input": { "type": "string", "description": "The input text that was sent." },
+                            "answers": { "type": "object", "description": "The answers, keyed by answer id; empty when the input failed." },
+                            "below_threshold": {
+                                "type": "array",
+                                "description": "This input's answers below the confidence threshold, in answer order, shaped like `ask`. Empty when the input failed or no threshold is set.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": { "type": "string", "description": "The answer id." },
+                                        "confidence": {
+                                            "type": ["number", "null"],
+                                            "description": "The confidence, or null when none was reported."
+                                        }
+                                    },
+                                    "required": ["id", "confidence"],
+                                    "additionalProperties": false
+                                }
+                            },
+                            "error": {
+                                "type": ["string", "null"],
+                                "description": "The failure message when the input could not be answered, else null."
+                            }
+                        },
+                        "required": ["index", "input", "answers", "below_threshold", "error"],
+                        "additionalProperties": false
+                    }
+                },
+                "done": { "type": "integer", "description": "How many inputs were answered." },
+                "failed": { "type": "integer", "description": "How many inputs failed." },
+                "not_sent": { "type": "integer", "description": "How many inputs were never sent (the run stopped early)." },
+                "warnings": {
+                    "type": "array",
+                    "description": "Confidence-threshold warnings, one line per answer below the threshold. Empty when no threshold is set.",
+                    "items": { "type": "string" }
+                }
+            },
+            "required": ["results", "done", "failed", "not_sent", "warnings"],
+            "additionalProperties": false
+        });
+    }
+    result
 }
 
 /// Dispatch a `tools/call` request to the named tool.
-async fn call_tool(params: &Value, config: Option<&Config>) -> Value {
+async fn call_tool(params: &Value, config: Option<&Config>, version: &str) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let args = params
         .get("arguments")
@@ -286,19 +412,28 @@ async fn call_tool(params: &Value, config: Option<&Config>) -> Value {
         "batch" => run_batch(&args, config).await,
         other => ToolOutcome::error(format!("unknown tool '{other}'")),
     };
-    tool_result(outcome)
+    tool_result(outcome, version)
 }
 
-/// Wrap a tool outcome in the MCP `tools/call` result shape.
-fn tool_result(outcome: ToolOutcome) -> Value {
+/// Wrap a tool outcome in the MCP `tools/call` result shape. `structuredContent`
+/// is added only on the structured version and only when the outcome carries a
+/// structured result; the text blocks are always present, so older clients are
+/// unaffected.
+fn tool_result(outcome: ToolOutcome, version: &str) -> Value {
     let mut content = vec![json!({ "type": "text", "text": outcome.text })];
     if let Some(notes) = outcome.notes {
         content.push(json!({ "type": "text", "text": notes }));
     }
-    json!({
+    let mut result = json!({
         "content": content,
         "isError": outcome.below
-    })
+    });
+    if let Some(structured) = outcome.structured
+        && has_structured_output(version)
+    {
+        result["structuredContent"] = structured;
+    }
+    result
 }
 
 /// `list_presets`: no arguments, returns one preset name per line.
@@ -308,6 +443,7 @@ async fn run_list_presets(_args: &Value) -> ToolOutcome {
             text: names.join("\n"),
             below: false,
             notes: None,
+            structured: None,
         },
         Err(e) => ToolOutcome::error(format!("Error: {e:#}")),
     }
@@ -321,6 +457,7 @@ fn run_list_profiles(config: Option<&Config>) -> ToolOutcome {
             text: render_profiles(cfg, ColorMode::off()),
             below: false,
             notes: None,
+            structured: None,
         },
         None => ToolOutcome::error(
             "no config file found (looked for rone.toml and ~/.config/rone/rone.toml)".to_string(),
@@ -364,7 +501,20 @@ async fn ask_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcome>
             }
         }
     }
-    Ok(with_warnings(text, warnings, common.as_json))
+    // Structured result: the answers and the below-threshold ids, built from
+    // the run before it is moved into the outcome.
+    let below_threshold: Vec<Value> = run
+        .below
+        .iter()
+        .map(|(id, conf)| json!({ "id": id, "confidence": conf }))
+        .collect();
+    let structured = json!({
+        "answers": run.answers,
+        "below_threshold": below_threshold
+    });
+    let mut outcome = with_warnings(text, warnings, common.as_json);
+    outcome.structured = Some(structured);
+    Ok(outcome)
 }
 
 /// `batch`: run many states through a preset.
@@ -414,7 +564,7 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
     let report = collect_batch(run, &states, target.min_confidence);
     let BatchReport {
         entries,
-        warnings,
+        warnings: warning_lines,
         done,
         failed,
         not_sent,
@@ -422,10 +572,10 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
     } = report;
     // with_warnings prepends the warnings as text lines, so join them with a
     // trailing newline the way the CLI prints them to stderr.
-    let warnings = if warnings.is_empty() {
+    let warnings = if warning_lines.is_empty() {
         String::new()
     } else {
-        let mut joined = warnings.join("\n");
+        let mut joined = warning_lines.join("\n");
         joined.push('\n');
         joined
     };
@@ -494,6 +644,45 @@ async fn batch_inner(args: &Value, config: Option<&Config>) -> Result<ToolOutcom
             outcome.text = format!("{}\n{message}", outcome.text.trim_end());
         }
     }
+    // Structured result: every input with its answers or error, plus the
+    // tallies. Built from the report so it agrees with the rendered counts.
+    // A hard failure (nothing obtained) returned above carries no structured
+    // result, so the field stays omitted there.
+    let results: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            // This input's below-threshold answers, shaped like `ask` returns,
+            // so a client reads both the same way instead of parsing the warning
+            // lines. Recomputed from the entry's answers with the same threshold
+            // collect_batch used, so it agrees with the warnings above. Empty when
+            // the input failed or no threshold is set.
+            let below: Vec<Value> = match target.min_confidence {
+                Some(min) => below_threshold(&entry.answers, min)
+                    .iter()
+                    .map(|(id, conf)| json!({ "id": id, "confidence": conf }))
+                    .collect(),
+                None => Vec::new(),
+            };
+            json!({
+                "index": entry.index,
+                "input": &entry.input,
+                "answers": &entry.answers,
+                "below_threshold": below,
+                "error": entry.error.clone()
+            })
+        })
+        .collect();
+    // The confidence warnings join the structured result so a client sees them
+    // without parsing the text blocks. Empty when no threshold is set.
+    let warnings_json: Vec<Value> = warning_lines.iter().map(|line| json!(line)).collect();
+    let structured = json!({
+        "results": results,
+        "done": done,
+        "failed": failed,
+        "not_sent": not_sent,
+        "warnings": warnings_json
+    });
+    outcome.structured = Some(structured);
     Ok(outcome)
 }
 
@@ -666,7 +855,7 @@ mod tests {
     #[tokio::test]
     async fn initialize_echoes_supported_version() {
         let msg = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#;
-        let resp = handle(msg, None).await.unwrap();
+        let resp = handle(msg, None, PROTOCOL_VERSION).await.unwrap();
         assert_eq!(resp["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(resp["result"]["serverInfo"]["name"], "rone");
         assert_eq!(resp["id"], 1);
@@ -675,14 +864,14 @@ mod tests {
     #[tokio::test]
     async fn initialize_falls_back_on_unknown_version() {
         let msg = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#;
-        let resp = handle(msg, None).await.unwrap();
+        let resp = handle(msg, None, PROTOCOL_VERSION).await.unwrap();
         assert_eq!(resp["result"]["protocolVersion"], PROTOCOL_VERSION);
     }
 
     #[tokio::test]
     async fn tools_list_has_the_four_tools() {
         let msg = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
-        let resp = handle(msg, None).await.unwrap();
+        let resp = handle(msg, None, PROTOCOL_VERSION).await.unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, vec!["list_presets", "list_profiles", "ask", "batch"]);
@@ -691,7 +880,7 @@ mod tests {
     #[tokio::test]
     async fn ask_with_unknown_profile_is_error() {
         let msg = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ask","arguments":{"preset":"triage","state":"x","profile":"nope"}}}"#;
-        let resp = handle(msg, None).await.unwrap();
+        let resp = handle(msg, None, PROTOCOL_VERSION).await.unwrap();
         assert_eq!(resp["result"]["isError"], true);
         assert!(
             resp["result"]["content"][0]["text"]
@@ -704,7 +893,7 @@ mod tests {
     #[tokio::test]
     async fn list_profiles_without_config_is_error() {
         let msg = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"list_profiles","arguments":{}}}"#;
-        let resp = handle(msg, None).await.unwrap();
+        let resp = handle(msg, None, PROTOCOL_VERSION).await.unwrap();
         assert_eq!(resp["result"]["isError"], true);
         assert!(
             resp["result"]["content"][0]["text"]
@@ -717,7 +906,10 @@ mod tests {
     #[test]
     fn json_mode_keeps_warnings_out_of_the_json_text() {
         let warning = "warning: answer 'a': confidence 0.50 is below threshold 0.90\n";
-        let result = tool_result(with_warnings("{\"a\": 1}".into(), warning.into(), true));
+        let result = tool_result(
+            with_warnings("{\"a\": 1}".into(), warning.into(), true),
+            PROTOCOL_VERSION,
+        );
         assert_eq!(result["isError"], true);
         let content = result["content"].as_array().unwrap();
         assert_eq!(content.len(), 2);
@@ -727,12 +919,18 @@ mod tests {
         assert_eq!(content[1]["text"], warning);
 
         // Text mode keeps the warnings in front of the table, in one block.
-        let result = tool_result(with_warnings("table".into(), warning.into(), false));
+        let result = tool_result(
+            with_warnings("table".into(), warning.into(), false),
+            PROTOCOL_VERSION,
+        );
         assert_eq!(result["content"].as_array().unwrap().len(), 1);
         assert_eq!(result["content"][0]["text"], format!("{warning}table"));
 
         // Nothing below the threshold: no error flag, one block.
-        let result = tool_result(with_warnings("table".into(), String::new(), true));
+        let result = tool_result(
+            with_warnings("table".into(), String::new(), true),
+            PROTOCOL_VERSION,
+        );
         assert_eq!(result["isError"], false);
         assert_eq!(result["content"].as_array().unwrap().len(), 1);
     }
@@ -758,7 +956,7 @@ mod tests {
     #[tokio::test]
     async fn ask_rejects_a_preset_name_that_escapes_the_preset_directories() {
         let msg = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ask","arguments":{"preset":"../Cargo","state":"x"}}}"#;
-        let resp = handle(msg, None).await.unwrap();
+        let resp = handle(msg, None, PROTOCOL_VERSION).await.unwrap();
         assert_eq!(resp["result"]["isError"], true);
         assert_eq!(
             resp["result"]["content"][0]["text"],
@@ -769,21 +967,21 @@ mod tests {
     #[tokio::test]
     async fn ping_returns_empty_object() {
         let msg = r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#;
-        let resp = handle(msg, None).await.unwrap();
+        let resp = handle(msg, None, PROTOCOL_VERSION).await.unwrap();
         assert_eq!(resp["result"], json!({}));
     }
 
     #[tokio::test]
     async fn unknown_method_is_method_not_found() {
         let msg = r#"{"jsonrpc":"2.0","id":4,"method":"bogus"}"#;
-        let resp = handle(msg, None).await.unwrap();
+        let resp = handle(msg, None, PROTOCOL_VERSION).await.unwrap();
         assert_eq!(resp["error"]["code"], -32601);
     }
 
     #[tokio::test]
     async fn unknown_tool_is_error_result() {
         let msg = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#;
-        let resp = handle(msg, None).await.unwrap();
+        let resp = handle(msg, None, PROTOCOL_VERSION).await.unwrap();
         assert_eq!(resp["result"]["isError"], true);
         assert!(
             resp["result"]["content"][0]["text"]
@@ -796,7 +994,7 @@ mod tests {
     #[tokio::test]
     async fn ask_without_preset_is_error() {
         let msg = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ask","arguments":{}}}"#;
-        let resp = handle(msg, None).await.unwrap();
+        let resp = handle(msg, None, PROTOCOL_VERSION).await.unwrap();
         assert_eq!(resp["result"]["isError"], true);
         assert!(
             resp["result"]["content"][0]["text"]
@@ -809,7 +1007,7 @@ mod tests {
     #[tokio::test]
     async fn batch_tool_advertises_the_fault_tolerance_arguments() {
         let msg = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
-        let resp = handle(msg, None).await.unwrap();
+        let resp = handle(msg, None, PROTOCOL_VERSION).await.unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
         let batch = tools
             .iter()
@@ -827,7 +1025,7 @@ mod tests {
     #[tokio::test]
     async fn batch_rejects_a_concurrency_below_one() {
         let msg = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"batch","arguments":{"preset":"triage","states":["x"],"concurrency":0}}}"#;
-        let resp = handle(msg, None).await.unwrap();
+        let resp = handle(msg, None, PROTOCOL_VERSION).await.unwrap();
         assert_eq!(resp["result"]["isError"], true);
         assert!(
             resp["result"]["content"][0]["text"]
@@ -848,7 +1046,7 @@ mod tests {
             let msg = format!(
                 r#"{{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{{"name":"batch","arguments":{bad}}}}}"#
             );
-            let resp = handle(&msg, None).await.unwrap();
+            let resp = handle(&msg, None, PROTOCOL_VERSION).await.unwrap();
             assert_eq!(resp["result"]["isError"], true, "arguments {bad}");
         }
     }
@@ -858,7 +1056,7 @@ mod tests {
         // A string such as "true" must be rejected, not silently defaulted,
         // like the other typed arguments.
         let msg = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"batch","arguments":{"preset":"triage","states":["x"],"continue_on_error":"true"}}}"#;
-        let resp = handle(msg, None).await.unwrap();
+        let resp = handle(msg, None, PROTOCOL_VERSION).await.unwrap();
         assert_eq!(resp["result"]["isError"], true);
         assert!(
             resp["result"]["content"][0]["text"]
@@ -871,7 +1069,7 @@ mod tests {
     #[tokio::test]
     async fn batch_without_states_is_error() {
         let msg = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"batch","arguments":{"preset":"triage"}}}"#;
-        let resp = handle(msg, None).await.unwrap();
+        let resp = handle(msg, None, PROTOCOL_VERSION).await.unwrap();
         assert_eq!(resp["result"]["isError"], true);
         assert!(
             resp["result"]["content"][0]["text"]
@@ -883,7 +1081,7 @@ mod tests {
 
     #[tokio::test]
     async fn bad_json_is_parse_error() {
-        let resp = handle("not json", None).await.unwrap();
+        let resp = handle("not json", None, PROTOCOL_VERSION).await.unwrap();
         assert_eq!(resp["error"]["code"], -32700);
         assert_eq!(resp["id"], Value::Null);
     }
@@ -891,6 +1089,94 @@ mod tests {
     #[tokio::test]
     async fn notification_returns_no_response() {
         let msg = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
-        assert!(handle(msg, None).await.is_none());
+        assert!(handle(msg, None, PROTOCOL_VERSION).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn tools_list_advertises_output_schema_only_on_the_structured_version() {
+        let msg = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+        let resp = handle(msg, None, PROTOCOL_VERSION).await.unwrap();
+        let tools = resp["result"]["tools"].as_array().unwrap();
+        // ask (2) and batch (3) carry an outputSchema; the list_* tools do not.
+        assert!(tools[2].get("outputSchema").is_some());
+        assert!(tools[3].get("outputSchema").is_some());
+        assert!(tools[0].get("outputSchema").is_none());
+        assert!(tools[1].get("outputSchema").is_none());
+        // The server always sends every declared field, so each schema lists its
+        // fields as required and forbids extra ones: a typed client can rely on
+        // the shape without guarding each field.
+        let ask_schema = &tools[2]["outputSchema"];
+        assert_eq!(ask_schema["additionalProperties"], false);
+        let props = ask_schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("answers"));
+        assert!(props.contains_key("below_threshold"));
+        assert_eq!(
+            ask_schema["required"],
+            json!(["answers", "below_threshold"])
+        );
+        // Each below_threshold row is an object with both fields required.
+        let row = &ask_schema["properties"]["below_threshold"]["items"];
+        assert_eq!(row["required"], json!(["id", "confidence"]));
+        // The batch schema describes the tallies alongside the per-input rows,
+        // and every top-level field is required.
+        let batch_props = tools[3]["outputSchema"]["properties"].as_object().unwrap();
+        for name in ["results", "done", "failed", "not_sent", "warnings"] {
+            assert!(batch_props.contains_key(name), "missing '{name}'");
+        }
+        assert_eq!(
+            tools[3]["outputSchema"]["required"],
+            json!(["results", "done", "failed", "not_sent", "warnings"])
+        );
+        // Each result row carries the below_threshold list, required too.
+        let row = &tools[3]["outputSchema"]["properties"]["results"]["items"];
+        assert_eq!(
+            row["required"],
+            json!(["index", "input", "answers", "below_threshold", "error"])
+        );
+        assert_eq!(
+            row["properties"]["below_threshold"]["items"]["required"],
+            json!(["id", "confidence"])
+        );
+    }
+
+    #[tokio::test]
+    async fn tools_list_has_no_output_schema_on_an_older_version() {
+        let msg = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+        let resp = handle(msg, None, DEFAULT_HEADER_VERSION).await.unwrap();
+        let tools = resp["result"]["tools"].as_array().unwrap();
+        for tool in tools {
+            assert!(tool.get("outputSchema").is_none());
+        }
+    }
+
+    #[test]
+    fn tool_result_adds_structured_content_only_on_the_structured_version() {
+        let structured = || ToolOutcome {
+            text: "table".into(),
+            below: false,
+            notes: None,
+            structured: Some(json!({ "answers": { "a": 1 }, "below_threshold": [] })),
+        };
+        // Structured version: the field is present and carries the value.
+        let result = tool_result(structured(), STRUCTURED_VERSION);
+        assert_eq!(result["structuredContent"]["answers"]["a"], 1);
+        // Older version: the text blocks stay, the structured field is absent.
+        let legacy = tool_result(structured(), DEFAULT_HEADER_VERSION);
+        assert_eq!(legacy["content"].as_array().unwrap().len(), 1);
+        assert!(legacy.get("structuredContent").is_none());
+    }
+
+    #[test]
+    fn tool_result_omits_structured_content_when_the_outcome_has_none() {
+        // list_* and error outcomes carry no structured value, so the field is
+        // omitted even on the structured version rather than sent empty.
+        let plain = ToolOutcome {
+            text: "table".into(),
+            below: false,
+            notes: None,
+            structured: None,
+        };
+        let result = tool_result(plain, STRUCTURED_VERSION);
+        assert!(result.get("structuredContent").is_none());
     }
 }

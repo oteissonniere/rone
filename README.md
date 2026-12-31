@@ -670,6 +670,23 @@ Optional arguments:
   `base_url`, `model`, `min_confidence`, `api_key` and `timeout`.
 - `json: true`: machine-readable JSON instead of the rendered table.
 
+**Structured output.** On protocol version `2025-06-18`, `ask` and `batch`
+return machine-readable results in addition to the rendered text: `tools/list`
+advertises an `outputSchema` for both tools, and their results carry a
+`structuredContent` object. For `ask` that object is `{ "answers",
+"below_threshold" }`; for `batch` it is an envelope `{ "results", "done",
+"failed", "not_sent", "warnings" }` with one row per input, each row carrying
+its own `below_threshold` list. Every field the schema declares is `required`
+and no extra field is allowed, so a typed client can rely on the shape. Older
+versions get the text blocks alone — `structuredContent` and `outputSchema` are
+omitted; over stdio the version is settled during `initialize`.
+
+Over Streamable HTTP the version comes from the `MCP-Protocol-Version` request
+header. A client that omits it is served the `2025-03-26` baseline and receives
+text only, with no `structuredContent`; send `MCP-Protocol-Version: 2025-06-18`
+to get the structured fields. A version the server does not support is rejected
+with a `400` and a `-32600` error rather than silently downgraded.
+
 Endpoint resolution in MCP mode follows the same rules as the CLI commands.
 For each call, the target is resolved from, in order: the `profile` argument,
 then the `RONE_PROFILE` environment variable, then the config file's
