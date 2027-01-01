@@ -23,7 +23,8 @@ const I18N = {
     label_name: 'name',
     api_key_placeholder: 'env:VAR or plain',
     profile_submit: 'Add / update',
-    profiles_hint: 'Writes go to ~/.config/rone/rone.toml — omitted fields keep their existing value (the API key is never erased). For api_key, prefer env:VAR (e.g. env:RONE_API_KEY) so the key is read from the environment instead of stored in plain text. Use ✎ to load a profile into the form; emptying min_confidence or timeout then clears it.',
+    profiles_hint: 'Writes go to ~/.config/rone/rone.toml — omitted fields keep their existing value. A base_url different from the stored one erases the API key unless you enter a new one; the same or an omitted base_url keeps it. For api_key, prefer env:VAR (e.g. env:RONE_API_KEY) so the key is read from the environment instead of stored in plain text. Use ✎ to load a profile into the form; emptying min_confidence or timeout then clears it.',
+    notice_key_erased: 'The API key was erased because the base_url now points to a different server. Enter a new key for it if needed.',
     presets: 'Presets',
     preset_save: 'Save',
     preset_delete: 'Delete (user copy)',
@@ -76,7 +77,8 @@ const I18N = {
     label_name: 'nom',
     api_key_placeholder: 'env:VAR ou clé en clair',
     profile_submit: 'Ajouter / modifier',
-    profiles_hint: 'Écriture dans ~/.config/rone/rone.toml — les champs omis gardent leur valeur existante (la clé API n\'est jamais effacée). Pour api_key, préférez env:VAR (ex. env:RONE_API_KEY) : la clé est alors lue depuis l\'environnement au lieu d\'être stockée en clair. Utilisez ✎ pour charger un profil dans le formulaire ; vider min_confidence ou timeout l\'efface alors.',
+    profiles_hint: 'Écriture dans ~/.config/rone/rone.toml — les champs omis gardent leur valeur existante. Un base_url différent du profil enregistré efface la clé API, sauf si vous saisissez une nouvelle clé ; un base_url identique ou omis la conserve. Pour api_key, préférez env:VAR (ex. env:RONE_API_KEY) : la clé est alors lue depuis l\'environnement au lieu d\'être stockée en clair. Utilisez ✎ pour charger un profil dans le formulaire ; vider min_confidence ou timeout l\'efface alors.',
+    notice_key_erased: 'Clé API effacée : le base_url pointe désormais vers un autre serveur. Saisissez une nouvelle clé si nécessaire.',
     presets: 'Presets',
     preset_save: 'Enregistrer',
     preset_delete: 'Supprimer (copy user)',
@@ -194,12 +196,10 @@ function renderProfiles(s) {
 
 // biome-ignore lint/correctness/noUnusedVariables: invoked from an inline onclick handler in the markup app.js generates, which Biome does not parse.
 async function setDefaultProfile(name) {
-  const p = STATE.profiles.find(x => x.name === name);
+  // Send only the name and the default flag: the server keeps every omitted
+  // field, so resending the (possibly stale) base_url would otherwise move the
+  // profile to that URL and erase its API key.
   const body = { name, default: true };
-  if (p.base_url) body.base_url = p.base_url;
-  if (p.model) body.model = p.model;
-  if (p.min_confidence != null) body.min_confidence = p.min_confidence;
-  if (p.timeout != null) body.timeout = p.timeout;
   try { await api('/api/profiles', 'POST', body); refresh(); } catch (e) { showErr(e.message); }
 }
 
@@ -240,7 +240,7 @@ document.getElementById('profile-form').addEventListener('submit', async e => {
   if (f.timeout !== '' && !Number.isNaN(Number(f.timeout))) body.timeout = Number(f.timeout);
   else if (editing && f.timeout === '') body.timeout = null;
   if (f.api_key) body.api_key = f.api_key;
-  try { await api('/api/profiles', 'POST', body); editingProfile = null; e.target.reset(); refresh(); } catch (err) { showErr(err.message); }
+  try { const data = await api('/api/profiles', 'POST', body); editingProfile = null; e.target.reset(); await refresh(); if (data && data.api_key_erased) showErr(t('notice_key_erased')); } catch (err) { showErr(err.message); }
 });
 
 function renderPresetList(s) {
