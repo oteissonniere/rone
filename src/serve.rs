@@ -479,8 +479,12 @@ fn upsert_profile(config: &mut Config, body: &ProfileBody) -> (Profile, bool) {
     let existing_key = existing.and_then(|p| p.api_key.as_ref().cloned());
     // The base_url changed only when the body gives one that differs from the
     // stored profile's. An omitted base_url, or the same one, changes nothing.
+    // A trailing slash is not a difference: "…/v1" and "…/v1/" name the same
+    // server, so they must not erase the key.
     let base_url_changed = match (&body.base_url, existing) {
-        (Some(given), Some(prev)) => given != &prev.base_url,
+        (Some(given), Some(prev)) => {
+            given.trim_end_matches('/') != prev.base_url.trim_end_matches('/')
+        }
         _ => false,
     };
     let api_key_erased = base_url_changed && body.api_key.is_none() && existing_key.is_some();
@@ -1960,6 +1964,24 @@ mod tests {
         assert!(!erased);
         assert_eq!(config.profiles["work"].base_url, "https://b.example");
         assert_eq!(config.profiles["work"].api_key.as_deref(), Some("env:NEW"));
+    }
+
+    /// A trailing slash is not a server change: "…/v1" and "…/v1/" name the
+    /// same server, so the key is kept and nothing is reported as erased.
+    #[test]
+    fn upsert_profile_keeps_key_when_only_a_trailing_slash_differs() {
+        let mut config = Config::default();
+        let seed: ProfileBody = serde_json::from_str(
+            r#"{"name":"work","base_url":"https://a.example/v1","api_key":"env:KEY"}"#,
+        )
+        .unwrap();
+        upsert_profile(&mut config, &seed);
+
+        let slashed: ProfileBody =
+            serde_json::from_str(r#"{"name":"work","base_url":"https://a.example/v1/"}"#).unwrap();
+        let (_, erased) = upsert_profile(&mut config, &slashed);
+        assert!(!erased);
+        assert_eq!(config.profiles["work"].api_key.as_deref(), Some("env:KEY"));
     }
 
     /// The Test Lab substitutes `{{name}}` placeholders like `--var` does.

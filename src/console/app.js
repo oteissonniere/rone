@@ -196,12 +196,10 @@ function renderProfiles(s) {
 
 // biome-ignore lint/correctness/noUnusedVariables: invoked from an inline onclick handler in the markup app.js generates, which Biome does not parse.
 async function setDefaultProfile(name) {
-  const p = STATE.profiles.find(x => x.name === name);
+  // Send only the name and the default flag: the server keeps every omitted
+  // field, so resending the (possibly stale) base_url would otherwise move the
+  // profile to that URL and erase its API key.
   const body = { name, default: true };
-  if (p.base_url) body.base_url = p.base_url;
-  if (p.model) body.model = p.model;
-  if (p.min_confidence != null) body.min_confidence = p.min_confidence;
-  if (p.timeout != null) body.timeout = p.timeout;
   try { await api('/api/profiles', 'POST', body); refresh(); } catch (e) { showErr(e.message); }
 }
 
