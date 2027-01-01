@@ -13,11 +13,11 @@ use rone::config::{
     single_profile,
 };
 use rone::{
-    BatchEntry, EvalResult, InstallKind, ModelList, build_request, eval_metrics, exe_install_kind,
-    format_duration, is_up_to_date, list_presets, load_eval_cases, load_preset_list,
-    parse_eval_cases, parse_vars, preset_dirs, read_state, read_states, render_answers,
-    render_batch, render_comparison, render_eval_comparison, render_eval_report, render_latency,
-    render_models, render_presets, validate,
+    BatchEntry, EvalOutcome, EvalResult, InstallKind, ModelList, build_request, eval_metrics,
+    exe_install_kind, format_duration, is_up_to_date, list_presets, load_eval_cases,
+    load_preset_list, parse_eval_cases, parse_vars, preset_dirs, read_state, read_states,
+    render_answers, render_batch, render_comparison, render_eval_comparison, render_eval_report,
+    render_latency, render_models, render_presets, validate,
 };
 
 use crate::client::{
@@ -574,9 +574,10 @@ async fn main() -> Result<()> {
                 }
             };
             let vars = parse_vars(&vars)?;
-            // Eval keeps aborting on the first failure, like a batch run
-            // without --continue-on-error: retries may still apply per case,
-            // and in comparison mode a failure stops the whole comparison.
+            // Each profile runs over the whole dataset. A profile that fails
+            // keeps its error instead of aborting the comparison, so the
+            // profiles that did run are still reported; a single profile still
+            // aborts the command with its error. Retries may apply per case.
             let inputs: Vec<String> = cases.iter().map(|case| case.input.clone()).collect();
 
             // Resolve every profile before sending anything, so an unknown
@@ -599,7 +600,7 @@ async fn main() -> Result<()> {
                 resolved.push((label, target));
             }
 
-            let mut compared: Vec<(String, String, Vec<EvalResult>)> = Vec::new();
+            let mut compared: Vec<(String, String, EvalOutcome)> = Vec::new();
             for (label, target) in resolved {
                 let run = run_all(
                     &target,
@@ -614,57 +615,90 @@ async fn main() -> Result<()> {
                 )
                 .await?;
                 let BatchRun { mut slots, cause } = run;
-                // Stop mode: report the failure that stopped the run — the first
-                // in time — rather than the lowest-numbered failed case, since
-                // concurrent failures land out of order.
-                if let Some(index) = cause {
-                    // Take the slot out: we return right away, so its place in
-                    // the vector no longer matters.
-                    if let RunSlot::Failed(err) = slots.swap_remove(index) {
-                        return Err(err.context(format!("case #{} failed", index + 1)));
-                    }
-                    // Unreachable: cause is only set on a failed slot.
-                    bail!("case #{} failed unexpectedly", index + 1);
-                }
-                let mut results = Vec::new();
-                for (i, slot) in slots.into_iter().enumerate() {
-                    match slot {
-                        RunSlot::Done(run) => results.push(EvalResult {
-                            input: cases[i].input.clone(),
-                            expected: cases[i].expected.clone(),
-                            answers: run.answers,
-                        }),
+                // Stop mode: at most one slot failed (the cause), and it is the
+                // first failure in time, not necessarily the lowest-numbered
+                // one, since concurrent failures land out of order.
+                let outcome = if let Some(index) = cause {
+                    // Take the slot out: only its error is kept, so its place
+                    // in the vector no longer matters.
+                    match slots.swap_remove(index) {
                         RunSlot::Failed(err) => {
-                            return Err(err.context(format!("case #{} failed", i + 1)));
+                            EvalOutcome::Failed(err.context(format!("case #{} failed", index + 1)))
                         }
-                        // Unreachable with stop_on_error: an unsent case always
-                        // follows a failed one, which has already returned. Kept
-                        // defensive so the match stays honest if that changes.
-                        RunSlot::NotSent => {
-                            bail!("case #{} was not sent: an earlier case failed", i + 1);
+                        // Unreachable: cause is only set on a failed slot.
+                        _ => bail!("case #{} failed unexpectedly", index + 1),
+                    }
+                } else {
+                    // Nothing failed: every slot is Done. (stop_on_error leaves
+                    // no NotSent without a Failed, and cause is None only when
+                    // nothing failed.)
+                    let mut results = Vec::new();
+                    for (i, slot) in slots.into_iter().enumerate() {
+                        match slot {
+                            RunSlot::Done(run) => results.push(EvalResult {
+                                input: cases[i].input.clone(),
+                                expected: cases[i].expected.clone(),
+                                answers: run.answers,
+                            }),
+                            // Unreachable: cause is None only when no slot
+                            // failed, and a NotSent always follows a failure.
+                            RunSlot::Failed(_) | RunSlot::NotSent => {
+                                bail!("case #{} did not complete", i + 1);
+                            }
                         }
                     }
-                }
-                compared.push((label, target.model.clone(), results));
+                    EvalOutcome::Done(results)
+                };
+                compared.push((label, target.model.clone(), outcome));
             }
 
             if comparing {
+                // Render the comparison (the profiles that ran), then report
+                // each failed profile on stderr. A failure exits 1, ahead of
+                // the accuracy gate, so a dead server is not masked by the
+                // profiles that happened to pass.
                 println!(
                     "{}",
                     render_eval_comparison(&compared, &preset, json, colors)
                 );
+                let mut failed = false;
+                for (label, _, outcome) in &compared {
+                    if let EvalOutcome::Failed(err) = outcome {
+                        eprintln!("profile '{label}': {err:#}");
+                        failed = true;
+                    }
+                }
+                if failed {
+                    std::process::exit(1);
+                }
             } else {
-                println!(
-                    "{}",
-                    render_eval_report(&compared[0].2, &preset, json, colors)
-                );
+                // A single profile: a failure aborts the command with its
+                // error, exactly as before; a success renders the report. The
+                // entry is moved out of the list because anyhow::Error is not
+                // Clone. A failure returns here, before the accuracy gate
+                // below; a success puts the entry back so that gate still
+                // applies to the one profile.
+                let (label, model, outcome) = compared.remove(0);
+                match outcome {
+                    EvalOutcome::Failed(err) => return Err(err),
+                    EvalOutcome::Done(results) => {
+                        println!("{}", render_eval_report(&results, &preset, json, colors));
+                        compared.push((label, model, EvalOutcome::Done(results)));
+                    }
+                }
             }
             if let Some(min) = min_accuracy {
                 // Every profile must reach the required overall accuracy; a
                 // single profile is gated the same way, so CI scripts can use
                 // one flag whether the dataset ran over one profile or several.
+                // A failed profile already exited (single) or returned 1
+                // (comparison), so only the profiles that ran are gated here.
                 let mut below = false;
-                for (label, _, results) in &compared {
+                for (label, _, outcome) in &compared {
+                    let results = match outcome {
+                        EvalOutcome::Done(results) => results,
+                        EvalOutcome::Failed(_) => continue,
+                    };
                     let metrics = eval_metrics(results, &preset);
                     if metrics.overall.accuracy < min {
                         below = true;

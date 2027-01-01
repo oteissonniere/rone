@@ -929,6 +929,19 @@ pub struct EvalResult {
     pub answers: BTreeMap<String, Value>,
 }
 
+/// The fate of one profile in an eval comparison. A profile either ran every
+/// case and produced results to render, or failed before that. Keeping both
+/// in one value lets a comparison show the profiles that did run while still
+/// reporting the ones that failed, and lets the caller drive the exit code
+/// from a single list.
+pub enum EvalOutcome {
+    /// The profile ran every case; the results to render and gate.
+    Done(Vec<EvalResult>),
+    /// The profile failed; the error that stopped it, already carrying the
+    /// number of the case that failed.
+    Failed(anyhow::Error),
+}
+
 /// One miss in an eval report: the case index (1-based), its input, the
 /// question, and the expected vs. got values (`<missing>` when the model
 /// answered nothing).
@@ -1357,56 +1370,67 @@ fn render_confusion(matrix: &ConfusionMatrix, colors: ColorMode) -> String {
     out
 }
 
-/// Render an eval comparison across profiles: each profile's full report in
-/// its own block, then a summary line with the overall accuracy of every
-/// profile. JSON: an array of `{profile, model, report}` objects.
+/// Render an eval comparison across profiles: each profile that ran gets its
+/// full report in its own block, then a summary line with the overall accuracy
+/// of every profile that ran. A profile that failed is left out of the text —
+/// the caller reports its error on stderr — and becomes a `{profile, model,
+/// error}` entry in JSON. JSON otherwise is an array of `{profile, model,
+/// report}` objects.
 pub fn render_eval_comparison(
-    profiles: &[(String, String, Vec<EvalResult>)],
+    profiles: &[(String, String, EvalOutcome)],
     preset: &Preset,
     as_json: bool,
     colors: ColorMode,
 ) -> String {
-    let computed: Vec<(String, String, EvalMetrics)> = profiles
-        .iter()
-        .map(|(profile, model, results)| {
-            (
-                profile.clone(),
-                model.clone(),
-                eval_metrics(results, preset),
-            )
-        })
-        .collect();
     if as_json {
-        let entries: Vec<Value> = computed
+        let entries: Vec<Value> = profiles
             .iter()
-            .map(|(profile, model, metrics)| {
-                json!({
+            .map(|(profile, model, outcome)| match outcome {
+                EvalOutcome::Done(results) => json!({
                     "profile": profile,
                     "model": model,
-                    "report": eval_report_json_value(metrics),
-                })
+                    "report": eval_report_json_value(&eval_metrics(results, preset)),
+                }),
+                EvalOutcome::Failed(err) => json!({
+                    "profile": profile,
+                    "model": model,
+                    "error": format!("{err:#}"),
+                }),
             })
             .collect();
         return serde_json::to_string_pretty(&entries).unwrap_or_default();
     }
+    // Text: only the profiles that ran get a block and a summary line; a
+    // failed profile is reported to stderr by the caller, not written here.
     let mut out = String::new();
-    for (i, (profile, model, metrics)) in computed.iter().enumerate() {
-        if i > 0 {
+    let mut ran = 0;
+    let mut summary: Vec<(String, f64)> = Vec::new();
+    for (profile, model, outcome) in profiles {
+        let results = match outcome {
+            EvalOutcome::Done(results) => results,
+            EvalOutcome::Failed(_) => continue,
+        };
+        let metrics = eval_metrics(results, preset);
+        if ran > 0 {
             out.push('\n');
         }
         out.push_str(&format!(
             "{}\n",
             colors.bold(&format!("--- {profile} ({model}) ---"))
         ));
-        out.push_str(&render_eval_text(metrics, colors));
+        out.push_str(&render_eval_text(&metrics, colors));
+        ran += 1;
+        summary.push((profile.clone(), metrics.overall.accuracy));
     }
-    out.push_str(&colors.bold("summary:\n"));
-    for (profile, _, metrics) in &computed {
-        let pct = format!("{:.1}%", metrics.overall.accuracy * 100.0);
-        out.push_str(&format!(
-            "  {profile}: {}\n",
-            paint_accuracy(colors, &pct, metrics.overall.accuracy)
-        ));
+    if ran > 0 {
+        out.push_str(&colors.bold("summary:\n"));
+        for (profile, accuracy) in &summary {
+            let pct = format!("{:.1}%", accuracy * 100.0);
+            out.push_str(&format!(
+                "  {profile}: {}\n",
+                paint_accuracy(colors, &pct, *accuracy)
+            ));
+        }
     }
     out
 }
@@ -2865,8 +2889,16 @@ instructions = "A human must handle this."
             ),
         ];
         let profiles = vec![
-            ("a".to_string(), "model-a".to_string(), good),
-            ("b".to_string(), "model-b".to_string(), mixed),
+            (
+                "a".to_string(),
+                "model-a".to_string(),
+                EvalOutcome::Done(good),
+            ),
+            (
+                "b".to_string(),
+                "model-b".to_string(),
+                EvalOutcome::Done(mixed),
+            ),
         ];
         let text = render_eval_comparison(&profiles, &preset, false, ColorMode::off());
         assert!(text.contains("--- a (model-a) ---"), "{text}");
@@ -2886,6 +2918,55 @@ instructions = "A human must handle this."
         assert_eq!(
             entries[0]["report"]["confusion"].as_array().unwrap().len(),
             1
+        );
+    }
+
+    #[test]
+    fn render_eval_comparison_reports_a_failed_profile_as_an_error() {
+        let preset = preset_of(vec![(
+            "department",
+            question(QuestionType::Choice, vec!["billing", "technical"]),
+        )]);
+        let good = vec![case(
+            "one",
+            r#"{"department": "billing"}"#,
+            r#"{"department": {"choice": "billing"}}"#,
+        )];
+        let profiles = vec![
+            (
+                "a".to_string(),
+                "model-a".to_string(),
+                EvalOutcome::Done(good),
+            ),
+            (
+                "b".to_string(),
+                "model-b".to_string(),
+                EvalOutcome::Failed(anyhow::anyhow!("case #1 failed: connection refused")),
+            ),
+        ];
+
+        // Text: only the profile that ran gets a block and a summary line; the
+        // failed one is absent, reported to stderr by the caller instead.
+        let text = render_eval_comparison(&profiles, &preset, false, ColorMode::off());
+        assert!(text.contains("--- a (model-a) ---"), "{text}");
+        assert!(!text.contains("--- b (model-b) ---"), "{text}");
+        assert!(text.contains("summary:"), "{text}");
+        assert!(text.contains("  a: 100.0%"), "{text}");
+        assert!(!text.contains("  b:"), "{text}");
+
+        // JSON: the failed profile becomes a {profile, model, error} entry,
+        // while the profile that ran keeps its report.
+        let json = render_eval_comparison(&profiles, &preset, true, ColorMode::off());
+        let entries: Vec<Value> = serde_json::from_str(&json).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["profile"], "a");
+        assert_eq!(entries[0]["report"]["overall"]["accuracy"], 1.0);
+        assert_eq!(entries[1]["profile"], "b");
+        assert_eq!(entries[1]["model"], "model-b");
+        assert_eq!(entries[1]["error"], "case #1 failed: connection refused");
+        assert!(
+            entries[1].get("report").is_none(),
+            "a failed profile has no report"
         );
     }
 

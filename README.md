@@ -429,9 +429,11 @@ live endpoint):
   exits with code `1`). `--profile a,b` compares profiles on the same
   dataset: one report block per profile, then a `summary:` line with each
   profile's accuracy; JSON mode emits an array of `{profile, model, report}`
-  objects. `--min-accuracy RATIO` exits with code `5` when a profile's
-  accuracy falls below the ratio (the report is printed first), so CI can
-  fail when a preset or a model regresses.
+  objects. A profile that fails does not stop the others: its error goes to
+  stderr (and becomes a `{profile, model, error}` JSON entry), and the run
+  exits with code `1`, ahead of the accuracy gate. `--min-accuracy RATIO`
+  exits with code `5` when a profile's accuracy falls below the ratio (the
+  report is printed first), so CI can fail when a preset or a model regresses.
 - **Profiles**: a config file (`rone.toml`) defines named server/model
   profiles (`base_url`, `model`, `min_confidence`, `api_key`, `timeout`);
   pick one with `--profile` (or the `RONE_PROFILE` environment variable) or

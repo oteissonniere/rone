@@ -7,7 +7,7 @@
 //! against the FNV-1a generator in `src/mock.rs`.
 
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -104,6 +104,19 @@ fn comparison_config(url: &str, name: &str) -> PathBuf {
     path
 }
 
+/// A temp config with three profiles (`a`, `b`, `c`), each pointing at its own
+/// endpoint, for `--profile a,b,c` tests where one profile fails.
+fn three_profile_config(a: &str, b: &str, c: &str, name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rone-it-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    let content = format!(
+        "[profiles.a]\nbase_url = \"{a}\"\nmodel = \"mock\"\n\n[profiles.b]\nbase_url = \"{b}\"\nmodel = \"mock\"\n\n[profiles.c]\nbase_url = \"{c}\"\nmodel = \"mock\"\n"
+    );
+    std::fs::write(&path, content).unwrap();
+    path
+}
+
 /// A temp eval dataset file (a JSON array of {"input", "expected"} objects).
 fn eval_dataset_file(name: &str, json: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("rone-it-{}", std::process::id()));
@@ -123,6 +136,31 @@ fn run_rone(args: &[&str]) -> (i32, String, String) {
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     (code, stdout, stderr)
+}
+
+/// Run an eval comparison over the given profiles in both text and JSON mode,
+/// returning ((text code, stdout, stderr), (json code, stdout, stderr)).
+fn run_eval_comparison(
+    config: &Path,
+    dataset: &Path,
+    profiles: &str,
+) -> ((i32, String, String), (i32, String, String)) {
+    let base = vec![
+        "--config",
+        config.to_str().unwrap(),
+        "eval",
+        "--preset",
+        "triage",
+        "--file",
+        dataset.to_str().unwrap(),
+        "--profile",
+        profiles,
+    ];
+    let text = run_rone(&base);
+    let mut json_args = base.clone();
+    json_args.push("--json");
+    let json = run_rone(&json_args);
+    (text, json)
 }
 
 #[test]
@@ -973,6 +1011,184 @@ fn eval_comparison_json_is_an_array_of_profile_reports() {
         1
     );
     assert_eq!(entries[1]["report"]["overall"]["accuracy"], 0.5);
+    drop(server);
+}
+
+#[test]
+fn eval_comparison_first_profile_failure_keeps_the_other_reports() {
+    let (url, server) = start_mock_server();
+    let dead = dead_url();
+    // `a` points at a dead endpoint; `b` and `c` at the mock.
+    let config = three_profile_config(&dead, &url, &url, "eval-first-fail.toml");
+    let dataset = half_accuracy_dataset("eval-first-fail-ds.json");
+
+    let ((tcode, tstdout, tstderr), (jcode, jstdout, jstderr)) =
+        run_eval_comparison(&config, &dataset, "a,b,c");
+
+    // A failure exits 1, ahead of any accuracy gate.
+    assert_eq!(tcode, 1, "stderr: {tstderr}");
+    assert_eq!(jcode, 1, "stderr: {jstderr}");
+
+    // Text: the profiles that ran keep their blocks and summary lines; the
+    // failed one is absent from stdout.
+    assert!(tstdout.contains("--- b (mock) ---"), "stdout: {tstdout}");
+    assert!(tstdout.contains("--- c (mock) ---"), "stdout: {tstdout}");
+    assert!(!tstdout.contains("--- a (mock) ---"), "stdout: {tstdout}");
+    assert!(tstdout.contains("summary:"), "stdout: {tstdout}");
+    assert!(tstdout.contains("  b: 50.0%"), "stdout: {tstdout}");
+    assert!(tstdout.contains("  c: 50.0%"), "stdout: {tstdout}");
+    assert!(!tstdout.contains("  a:"), "stdout: {tstdout}");
+    // The error names the failed profile and the case that stopped it.
+    assert!(tstderr.contains("profile 'a'"), "stderr: {tstderr}");
+    assert!(tstderr.contains("case #1 failed"), "stderr: {tstderr}");
+
+    // JSON: stdout stays a valid array; the failed profile becomes a
+    // {profile, model, error} entry, the others keep their report.
+    let entries: Vec<Value> = serde_json::from_str(&jstdout).expect("stdout is a JSON array");
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["profile"], "a");
+    assert!(
+        entries[0].get("report").is_none(),
+        "failed profile has no report"
+    );
+    assert!(
+        entries[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("case #1 failed"),
+        "error entry: {}",
+        entries[0]["error"]
+    );
+    assert_eq!(entries[1]["profile"], "b");
+    assert_eq!(entries[1]["report"]["overall"]["accuracy"], 0.5);
+    assert_eq!(entries[2]["profile"], "c");
+    assert_eq!(entries[2]["report"]["overall"]["accuracy"], 0.5);
+    drop(server);
+}
+
+#[test]
+fn eval_comparison_middle_profile_failure_keeps_the_other_reports() {
+    let (url, server) = start_mock_server();
+    let dead = dead_url();
+    // `b` points at a dead endpoint; a profile after it must still run, so a
+    // dead server does not mask the others.
+    let config = three_profile_config(&url, &dead, &url, "eval-middle-fail.toml");
+    let dataset = half_accuracy_dataset("eval-middle-fail-ds.json");
+
+    let ((tcode, tstdout, tstderr), (jcode, jstdout, jstderr)) =
+        run_eval_comparison(&config, &dataset, "a,b,c");
+
+    assert_eq!(tcode, 1, "stderr: {tstderr}");
+    assert_eq!(jcode, 1, "stderr: {jstderr}");
+
+    // a and c ran; b failed.
+    assert!(tstdout.contains("--- a (mock) ---"), "stdout: {tstdout}");
+    assert!(tstdout.contains("--- c (mock) ---"), "stdout: {tstdout}");
+    assert!(!tstdout.contains("--- b (mock) ---"), "stdout: {tstdout}");
+    assert!(tstdout.contains("  a: 50.0%"), "stdout: {tstdout}");
+    assert!(tstdout.contains("  c: 50.0%"), "stdout: {tstdout}");
+    assert!(!tstdout.contains("  b:"), "stdout: {tstdout}");
+    assert!(tstderr.contains("profile 'b'"), "stderr: {tstderr}");
+    assert!(tstderr.contains("case #1 failed"), "stderr: {tstderr}");
+
+    let entries: Vec<Value> = serde_json::from_str(&jstdout).expect("stdout is a JSON array");
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["profile"], "a");
+    assert_eq!(entries[0]["report"]["overall"]["accuracy"], 0.5);
+    assert_eq!(entries[1]["profile"], "b");
+    assert!(
+        entries[1].get("report").is_none(),
+        "failed profile has no report"
+    );
+    assert!(
+        entries[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("case #1 failed"),
+        "error entry: {}",
+        entries[1]["error"]
+    );
+    assert_eq!(entries[2]["profile"], "c");
+    assert_eq!(entries[2]["report"]["overall"]["accuracy"], 0.5);
+    drop(server);
+}
+
+#[test]
+fn eval_comparison_last_profile_failure_keeps_the_other_reports() {
+    let (url, server) = start_mock_server();
+    let dead = dead_url();
+    // `c` points at a dead endpoint; a and b run.
+    let config = three_profile_config(&url, &url, &dead, "eval-last-fail.toml");
+    let dataset = half_accuracy_dataset("eval-last-fail-ds.json");
+
+    let ((tcode, tstdout, tstderr), (jcode, jstdout, jstderr)) =
+        run_eval_comparison(&config, &dataset, "a,b,c");
+
+    assert_eq!(tcode, 1, "stderr: {tstderr}");
+    assert_eq!(jcode, 1, "stderr: {jstderr}");
+
+    assert!(tstdout.contains("--- a (mock) ---"), "stdout: {tstdout}");
+    assert!(tstdout.contains("--- b (mock) ---"), "stdout: {tstdout}");
+    assert!(!tstdout.contains("--- c (mock) ---"), "stdout: {tstdout}");
+    assert!(tstdout.contains("  a: 50.0%"), "stdout: {tstdout}");
+    assert!(tstdout.contains("  b: 50.0%"), "stdout: {tstdout}");
+    assert!(!tstdout.contains("  c:"), "stdout: {tstdout}");
+    assert!(tstderr.contains("profile 'c'"), "stderr: {tstderr}");
+    assert!(tstderr.contains("case #1 failed"), "stderr: {tstderr}");
+
+    let entries: Vec<Value> = serde_json::from_str(&jstdout).expect("stdout is a JSON array");
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["profile"], "a");
+    assert_eq!(entries[1]["profile"], "b");
+    assert_eq!(entries[2]["profile"], "c");
+    assert!(
+        entries[2].get("report").is_none(),
+        "failed profile has no report"
+    );
+    assert!(
+        entries[2]["error"]
+            .as_str()
+            .unwrap()
+            .contains("case #1 failed"),
+        "error entry: {}",
+        entries[2]["error"]
+    );
+    drop(server);
+}
+
+#[test]
+fn eval_failure_exit_code_outranks_the_min_accuracy_gate() {
+    let (url, server) = start_mock_server();
+    let dead = dead_url();
+    // `a` is dead; b and c reach 50%, below the required 60%. The failure must
+    // exit 1, not the accuracy gate's 5, and the accuracy gate must not run.
+    let config = three_profile_config(&dead, &url, &url, "eval-priority.toml");
+    let dataset = half_accuracy_dataset("eval-priority-ds.json");
+
+    let (code, _stdout, stderr) = run_rone(&[
+        "--config",
+        config.to_str().unwrap(),
+        "eval",
+        "--preset",
+        "triage",
+        "--file",
+        dataset.to_str().unwrap(),
+        "--profile",
+        "a,b,c",
+        "--min-accuracy",
+        "0.6",
+    ]);
+
+    assert_eq!(
+        code, 1,
+        "a failure outranks the accuracy gate: stderr: {stderr}"
+    );
+    assert!(stderr.contains("profile 'a'"), "stderr: {stderr}");
+    // The accuracy gate is never reached, so its message is absent.
+    assert!(
+        !stderr.contains("below the required"),
+        "accuracy gate should not run after a failure: {stderr}"
+    );
     drop(server);
 }
 
