@@ -718,11 +718,13 @@ async fn main() -> Result<()> {
                         } else {
                             String::new()
                         };
-                        // Four decimals, so the two numbers can never print
-                        // identically-rounded while still contradicting each
-                        // other (0.597 against a 0.60 requirement).
+                        // Print the numbers unrounded: rounding can make the
+                        // achieved accuracy and the required minimum look equal
+                        // while the first is still below the second (0.6667
+                        // against a 0.6667 requirement from 2 of 3). Unrounded
+                        // values are never self-contradictory, just less tidy.
                         eprintln!(
-                            "{prefix}accuracy {:.4} is below the required {min:.4}",
+                            "{prefix}accuracy {} is below the required {min}",
                             metrics.overall.accuracy
                         );
                     }

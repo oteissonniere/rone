@@ -1229,10 +1229,10 @@ fn eval_min_accuracy_below_threshold_exits_5_with_the_report() {
     ]);
 
     assert_eq!(code, 5, "stderr: {stderr}");
-    // Four decimals on both sides, so the achieved accuracy and the required
-    // minimum can never print identically while still contradicting each other.
+    // Unrounded, so the achieved accuracy and the required minimum are never
+    // printed equal while the first is still below the second.
     assert!(
-        stderr.contains("accuracy 0.5000 is below the required 0.6000"),
+        stderr.contains("accuracy 0.5 is below the required 0.6"),
         "stderr: {stderr}"
     );
     assert!(
@@ -1272,6 +1272,99 @@ fn eval_min_accuracy_met_exactly_exits_0() {
         stdout.contains("eval: 2 inputs, 2 answers"),
         "stdout: {stdout}"
     );
+    drop(server);
+}
+
+#[test]
+fn eval_min_accuracy_never_contradicts_itself_on_a_repeating_fraction() {
+    let (url, server) = start_mock_server();
+    let config = empty_config();
+    // Two of three cases match the mock (the third expects billing but the mock
+    // returns sales), so the accuracy is 2/3. A threshold of 0.6667 is
+    // plausible, and rounding to four decimals would print the achieved
+    // accuracy and the required minimum as the same 0.6667 even though the
+    // first is below the second. Unrounded values stay distinct.
+    let dataset = eval_dataset_file(
+        "eval-min-two-thirds.json",
+        r#"[
+            { "input": "My router keeps dropping the connection.",
+              "expected": { "department": "technical" } },
+            { "input": "My invoice shows the wrong amount.",
+              "expected": { "department": "billing" } },
+            { "input": "I was billed twice for the same invoice.",
+              "expected": { "department": "billing" } }
+        ]"#,
+    );
+
+    let (code, stdout, stderr) = run_rone(&[
+        "--config",
+        config.to_str().unwrap(),
+        "eval",
+        "--preset",
+        "triage",
+        "--file",
+        dataset.to_str().unwrap(),
+        "--base-url",
+        &url,
+        "--model",
+        "mock",
+        "--min-accuracy",
+        "0.6667",
+    ]);
+
+    assert_eq!(code, 5, "stderr: {stderr}");
+    assert!(
+        stderr.contains("accuracy 0.6666666666666666 is below the required 0.6667"),
+        "stderr: {stderr}"
+    );
+    // The report is still printed even though the gate fails.
+    assert!(!stdout.trim().is_empty(), "stdout should carry the report");
+    drop(server);
+}
+
+#[test]
+fn eval_min_accuracy_gate_says_once_per_run_and_keeps_json_valid_in_comparison() {
+    let (url, server) = start_mock_server();
+    let config = comparison_config(&url, "eval-cmp-gate-once.toml");
+    let dataset = no_expected_dataset("eval-cmp-gate-once-ds.json");
+
+    // The dataset carries no expected answer for either profile, so the gate
+    // cannot be met. The message is said once for the whole run, not once per
+    // profile, and the run exits 5.
+    let base = vec![
+        "--config",
+        config.to_str().unwrap(),
+        "eval",
+        "--preset",
+        "triage",
+        "--file",
+        dataset.to_str().unwrap(),
+        "--profile",
+        "a,b",
+        "--min-accuracy",
+        "0.6",
+    ];
+    let text = run_rone(&base);
+    assert_eq!(text.0, 5, "stderr: {}", text.2);
+    assert_eq!(
+        text.2
+            .matches("no expected answers: the accuracy gate cannot be met")
+            .count(),
+        1,
+        "the gate message is said once, not per profile: {}",
+        text.2
+    );
+
+    // --json: stdout stays a valid array (both profiles reported, each with an
+    // overall total of 0) even though the gate still exits 5.
+    let mut json_args = base.clone();
+    json_args.push("--json");
+    let json = run_rone(&json_args);
+    assert_eq!(json.0, 5, "stderr: {}", json.2);
+    let entries: Vec<Value> = serde_json::from_str(&json.1).expect("stdout is a JSON array");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["report"]["overall"]["total"], 0);
+    assert_eq!(entries[1]["report"]["overall"]["total"], 0);
     drop(server);
 }
 
