@@ -615,9 +615,11 @@ async fn main() -> Result<()> {
                 )
                 .await?;
                 let BatchRun { mut slots, cause } = run;
-                // Stop mode: at most one slot failed (the cause), and it is the
-                // first failure in time, not necessarily the lowest-numbered
-                // one, since concurrent failures land out of order.
+                // Stop mode: `cause` is the input whose failure stopped the
+                // run — the first failure in time, not necessarily the
+                // lowest-numbered one, since concurrent failures land out of
+                // order. Requests already in flight may have failed too, but
+                // only the cause is reported.
                 let outcome = if let Some(index) = cause {
                     // Take the slot out: only its error is kept, so its place
                     // in the vector no longer matters.
@@ -691,8 +693,9 @@ async fn main() -> Result<()> {
                 // Every profile must reach the required overall accuracy; a
                 // single profile is gated the same way, so CI scripts can use
                 // one flag whether the dataset ran over one profile or several.
-                // A failed profile already exited (single) or returned 1
-                // (comparison), so only the profiles that ran are gated here.
+                // A failed profile already ended the command — a single profile
+                // returns its error, a comparison exits 1 — so only the
+                // profiles that ran are gated here.
                 let mut below = false;
                 for (label, _, outcome) in &compared {
                     let results = match outcome {
@@ -700,6 +703,14 @@ async fn main() -> Result<()> {
                         EvalOutcome::Failed(_) => continue,
                     };
                     let metrics = eval_metrics(results, &preset);
+                    if metrics.overall.total == 0 {
+                        // No case carries an expected answer, so accuracy
+                        // cannot be measured and the gate cannot be met. The
+                        // dataset is the same for every profile, so this is
+                        // said once, not per profile.
+                        eprintln!("no expected answers: the accuracy gate cannot be met");
+                        std::process::exit(5);
+                    }
                     if metrics.overall.accuracy < min {
                         below = true;
                         let prefix = if comparing {
@@ -707,8 +718,13 @@ async fn main() -> Result<()> {
                         } else {
                             String::new()
                         };
+                        // Print the numbers unrounded: rounding can make the
+                        // achieved accuracy and the required minimum look equal
+                        // while the first is still below the second (0.6667
+                        // against a 0.6667 requirement from 2 of 3). Unrounded
+                        // values are never self-contradictory, just less tidy.
                         eprintln!(
-                            "{prefix}accuracy {:.2} is below the required {min:.2}",
+                            "{prefix}accuracy {} is below the required {min}",
                             metrics.overall.accuracy
                         );
                     }
