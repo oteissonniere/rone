@@ -433,7 +433,9 @@ live endpoint):
   stderr (and becomes a `{profile, model, error}` JSON entry), and the run
   exits with code `1`, ahead of the accuracy gate. `--min-accuracy RATIO`
   exits with code `5` when a profile's accuracy falls below the ratio (the
-  report is printed first), so CI can fail when a preset or a model regresses.
+  report is printed first), so CI can fail when a preset or a model regresses;
+  the gate also fails with code `5` when the dataset carries no expected
+  answers at all, since such a run can never meet the ratio.
 - **Profiles**: a config file (`rone.toml`) defines named server/model
   profiles (`base_url`, `model`, `min_confidence`, `api_key`, `timeout`);
   pick one with `--profile` (or the `RONE_PROFILE` environment variable) or

@@ -984,9 +984,10 @@ pub struct ConfusionRow {
 
 /// The confusion matrix of one `choice` question: what was expected (rows)
 /// against what came back (columns). Columns are the preset's options, then
-/// unexpected answers in first-seen order, then `<missing>` when a labeled
-/// case came back empty. Rows are the expected values that appear, in option
-/// order and then first-seen order.
+/// unexpected answers in first-seen order — a labeled case that came back
+/// empty is the unexpected answer `<missing>`, placed in that same order.
+/// Rows are the expected values that appear, in option order and then
+/// first-seen order.
 #[derive(Debug, PartialEq, Serialize)]
 pub struct ConfusionMatrix {
     pub question: String,
@@ -1136,8 +1137,9 @@ pub fn eval_metrics(results: &[EvalResult], preset: &Preset) -> EvalMetrics {
 }
 
 /// Build the confusion matrix of one `choice` question from the (expected,
-/// answer) pairs of the labeled cases. Cases whose expected value is
-/// unusable are left out, like the tallies do. `None` when no case is left.
+/// answer) pairs of the labeled cases. Cases whose expected value is unusable
+/// are left out here, though the tallies still count them as misses, so the
+/// two totals can differ. `None` when no case is left.
 fn build_confusion(
     question: &str,
     options: &[String],
@@ -1319,7 +1321,14 @@ fn render_eval_text(metrics: &EvalMetrics, colors: ColorMode) -> String {
         }
     }
     if metrics.misses.is_empty() {
-        out.push_str("all answers match\n");
+        // No misses — but there may be nothing to match: a dataset where no
+        // case carries an expected answer. Say so instead of claiming every
+        // answer matched.
+        if metrics.overall.total == 0 {
+            out.push_str("no expected answers\n");
+        } else {
+            out.push_str("all answers match\n");
+        }
         return out;
     }
     out.push_str(&colors.bold("misses:\n"));
@@ -1371,11 +1380,12 @@ fn render_confusion(matrix: &ConfusionMatrix, colors: ColorMode) -> String {
 }
 
 /// Render an eval comparison across profiles: each profile that ran gets its
-/// full report in its own block, then a summary line with the overall accuracy
-/// of every profile that ran. A profile that failed is left out of the text —
-/// the caller reports its error on stderr — and becomes a `{profile, model,
-/// error}` entry in JSON. JSON otherwise is an array of `{profile, model,
-/// report}` objects.
+/// full report in its own block, then a summary line for every profile — the
+/// overall accuracy of those that ran (`n/a` when the dataset carries no
+/// expected answer), or `failed` for one that did not run. The caller reports
+/// a failed profile's error on stderr; in JSON a failed profile becomes a
+/// `{profile, model, error}` entry. JSON otherwise is an array of
+/// `{profile, model, report}` objects.
 pub fn render_eval_comparison(
     profiles: &[(String, String, EvalOutcome)],
     preset: &Preset,
@@ -1400,36 +1410,50 @@ pub fn render_eval_comparison(
             .collect();
         return serde_json::to_string_pretty(&entries).unwrap_or_default();
     }
-    // Text: only the profiles that ran get a block and a summary line; a
-    // failed profile is reported to stderr by the caller, not written here.
+    // Text: every profile that ran gets a block. A failed profile is reported
+    // to stderr by the caller, but still gets a `failed` line in the summary
+    // so the summary does not silently drop it. A profile whose dataset has
+    // no expected answer cannot be measured, shown as `n/a`.
+    enum SummaryLine {
+        Ran(f64, usize),
+        Failed,
+    }
     let mut out = String::new();
     let mut ran = 0;
-    let mut summary: Vec<(String, f64)> = Vec::new();
+    let mut summary: Vec<(String, SummaryLine)> = Vec::new();
     for (profile, model, outcome) in profiles {
-        let results = match outcome {
-            EvalOutcome::Done(results) => results,
-            EvalOutcome::Failed(_) => continue,
-        };
-        let metrics = eval_metrics(results, preset);
-        if ran > 0 {
-            out.push('\n');
+        match outcome {
+            EvalOutcome::Done(results) => {
+                let metrics = eval_metrics(results, preset);
+                if ran > 0 {
+                    out.push('\n');
+                }
+                out.push_str(&format!(
+                    "{}\n",
+                    colors.bold(&format!("--- {profile} ({model}) ---"))
+                ));
+                out.push_str(&render_eval_text(&metrics, colors));
+                ran += 1;
+                summary.push((
+                    profile.clone(),
+                    SummaryLine::Ran(metrics.overall.accuracy, metrics.overall.total),
+                ));
+            }
+            EvalOutcome::Failed(_) => summary.push((profile.clone(), SummaryLine::Failed)),
         }
-        out.push_str(&format!(
-            "{}\n",
-            colors.bold(&format!("--- {profile} ({model}) ---"))
-        ));
-        out.push_str(&render_eval_text(&metrics, colors));
-        ran += 1;
-        summary.push((profile.clone(), metrics.overall.accuracy));
     }
-    if ran > 0 {
+    if !summary.is_empty() {
         out.push_str(&colors.bold("summary:\n"));
-        for (profile, accuracy) in &summary {
-            let pct = format!("{:.1}%", accuracy * 100.0);
-            out.push_str(&format!(
-                "  {profile}: {}\n",
-                paint_accuracy(colors, &pct, *accuracy)
-            ));
+        for (profile, line) in &summary {
+            let rendered = match line {
+                SummaryLine::Ran(_, 0) => "n/a".to_string(),
+                SummaryLine::Ran(accuracy, _) => {
+                    let pct = format!("{:.1}%", accuracy * 100.0);
+                    paint_accuracy(colors, &pct, *accuracy)
+                }
+                SummaryLine::Failed => colors.red("failed").to_string(),
+            };
+            out.push_str(&format!("  {profile}: {}\n", rendered));
         }
     }
     out
@@ -2945,14 +2969,15 @@ instructions = "A human must handle this."
             ),
         ];
 
-        // Text: only the profile that ran gets a block and a summary line; the
-        // failed one is absent, reported to stderr by the caller instead.
+        // Text: only the profile that ran gets a block; the failed one is
+        // reported to stderr by the caller, but still appears in the summary
+        // as `failed`, so the summary does not silently drop it.
         let text = render_eval_comparison(&profiles, &preset, false, ColorMode::off());
         assert!(text.contains("--- a (model-a) ---"), "{text}");
         assert!(!text.contains("--- b (model-b) ---"), "{text}");
         assert!(text.contains("summary:"), "{text}");
         assert!(text.contains("  a: 100.0%"), "{text}");
-        assert!(!text.contains("  b:"), "{text}");
+        assert!(text.contains("  b: failed"), "{text}");
 
         // JSON: the failed profile becomes a {profile, model, error} entry,
         // while the profile that ran keeps its report.
@@ -2982,6 +3007,64 @@ instructions = "A human must handle this."
             report,
             "eval: 1 inputs, 1 answers\n  department    1/1  100.0%\nall answers match\n"
         );
+    }
+
+    #[test]
+    fn render_eval_report_says_no_expected_answers_when_dataset_has_none() {
+        // No case carries an expected answer, so there is nothing to match:
+        // the report says so instead of claiming every answer matched.
+        let results = vec![case(
+            "one",
+            r#"{}"#,
+            r#"{"department": {"choice": "billing"}}"#,
+        )];
+        let report = render_eval_report(&results, &bare_preset(), false, ColorMode::off());
+        assert_eq!(report, "eval: 1 inputs, 0 answers\nno expected answers\n");
+    }
+
+    #[test]
+    fn render_eval_comparison_marks_a_profile_without_expected_answers_as_na() {
+        let preset = preset_of(vec![(
+            "department",
+            question(QuestionType::Choice, vec!["billing", "technical"]),
+        )]);
+        let labeled = vec![case(
+            "one",
+            r#"{"department": "billing"}"#,
+            r#"{"department": {"choice": "billing"}}"#,
+        )];
+        // A dataset where no case carries an expected answer: accuracy cannot
+        // be measured, so the summary shows n/a rather than a misleading 0.
+        let unlabeled = vec![case(
+            "one",
+            r#"{}"#,
+            r#"{"department": {"choice": "billing"}}"#,
+        )];
+        let profiles = vec![
+            (
+                "a".to_string(),
+                "model-a".to_string(),
+                EvalOutcome::Done(labeled),
+            ),
+            (
+                "b".to_string(),
+                "model-b".to_string(),
+                EvalOutcome::Done(unlabeled),
+            ),
+        ];
+
+        let text = render_eval_comparison(&profiles, &preset, false, ColorMode::off());
+        assert!(text.contains("  a: 100.0%"), "{text}");
+        assert!(text.contains("  b: n/a"), "{text}");
+        // The unlabeled profile's own report says there is nothing to match.
+        assert!(text.contains("no expected answers"), "{text}");
+
+        // JSON still reports both, with the unlabeled profile's total at 0.
+        let json = render_eval_comparison(&profiles, &preset, true, ColorMode::off());
+        let entries: Vec<Value> = serde_json::from_str(&json).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["report"]["overall"]["total"], 1);
+        assert_eq!(entries[1]["report"]["overall"]["total"], 0);
     }
 
     #[test]

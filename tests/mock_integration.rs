@@ -937,6 +937,18 @@ fn half_accuracy_dataset(name: &str) -> PathBuf {
     )
 }
 
+/// A dataset where no case carries an expected answer (`expected` defaults to
+/// an empty map), so accuracy cannot be measured and there is nothing to match.
+fn no_expected_dataset(name: &str) -> PathBuf {
+    eval_dataset_file(
+        name,
+        r#"[
+            { "input": "I was billed twice for the same invoice." },
+            { "input": "My router keeps dropping the connection." }
+        ]"#,
+    )
+}
+
 #[test]
 fn eval_comparison_renders_one_block_per_profile_and_summarises() {
     let (url, server) = start_mock_server();
@@ -1030,14 +1042,14 @@ fn eval_comparison_first_profile_failure_keeps_the_other_reports() {
     assert_eq!(jcode, 1, "stderr: {jstderr}");
 
     // Text: the profiles that ran keep their blocks and summary lines; the
-    // failed one is absent from stdout.
+    // failed one has no report block but is named in the summary as `failed`.
     assert!(tstdout.contains("--- b (mock) ---"), "stdout: {tstdout}");
     assert!(tstdout.contains("--- c (mock) ---"), "stdout: {tstdout}");
     assert!(!tstdout.contains("--- a (mock) ---"), "stdout: {tstdout}");
     assert!(tstdout.contains("summary:"), "stdout: {tstdout}");
     assert!(tstdout.contains("  b: 50.0%"), "stdout: {tstdout}");
     assert!(tstdout.contains("  c: 50.0%"), "stdout: {tstdout}");
-    assert!(!tstdout.contains("  a:"), "stdout: {tstdout}");
+    assert!(tstdout.contains("  a: failed"), "stdout: {tstdout}");
     // The error names the failed profile and the case that stopped it.
     assert!(tstderr.contains("profile 'a'"), "stderr: {tstderr}");
     assert!(tstderr.contains("case #1 failed"), "stderr: {tstderr}");
@@ -1081,13 +1093,13 @@ fn eval_comparison_middle_profile_failure_keeps_the_other_reports() {
     assert_eq!(tcode, 1, "stderr: {tstderr}");
     assert_eq!(jcode, 1, "stderr: {jstderr}");
 
-    // a and c ran; b failed.
+    // a and c ran; b failed. The failed profile is named in the summary.
     assert!(tstdout.contains("--- a (mock) ---"), "stdout: {tstdout}");
     assert!(tstdout.contains("--- c (mock) ---"), "stdout: {tstdout}");
     assert!(!tstdout.contains("--- b (mock) ---"), "stdout: {tstdout}");
     assert!(tstdout.contains("  a: 50.0%"), "stdout: {tstdout}");
     assert!(tstdout.contains("  c: 50.0%"), "stdout: {tstdout}");
-    assert!(!tstdout.contains("  b:"), "stdout: {tstdout}");
+    assert!(tstdout.contains("  b: failed"), "stdout: {tstdout}");
     assert!(tstderr.contains("profile 'b'"), "stderr: {tstderr}");
     assert!(tstderr.contains("case #1 failed"), "stderr: {tstderr}");
 
@@ -1132,7 +1144,7 @@ fn eval_comparison_last_profile_failure_keeps_the_other_reports() {
     assert!(!tstdout.contains("--- c (mock) ---"), "stdout: {tstdout}");
     assert!(tstdout.contains("  a: 50.0%"), "stdout: {tstdout}");
     assert!(tstdout.contains("  b: 50.0%"), "stdout: {tstdout}");
-    assert!(!tstdout.contains("  c:"), "stdout: {tstdout}");
+    assert!(tstdout.contains("  c: failed"), "stdout: {tstdout}");
     assert!(tstderr.contains("profile 'c'"), "stderr: {tstderr}");
     assert!(tstderr.contains("case #1 failed"), "stderr: {tstderr}");
 
@@ -1217,8 +1229,10 @@ fn eval_min_accuracy_below_threshold_exits_5_with_the_report() {
     ]);
 
     assert_eq!(code, 5, "stderr: {stderr}");
+    // Four decimals on both sides, so the achieved accuracy and the required
+    // minimum can never print identically while still contradicting each other.
     assert!(
-        stderr.contains("accuracy 0.50 is below the required 0.60"),
+        stderr.contains("accuracy 0.5000 is below the required 0.6000"),
         "stderr: {stderr}"
     );
     assert!(
@@ -1290,4 +1304,99 @@ fn eval_resolves_every_profile_before_sending_anything() {
         "the unknown profile fails, not the dead connection: {stderr}"
     );
     assert!(stdout.is_empty(), "nothing ran, so no report: {stdout}");
+}
+
+#[test]
+fn eval_report_says_no_expected_answers_when_dataset_has_none() {
+    let (url, server) = start_mock_server();
+    let config = empty_config();
+    let dataset = no_expected_dataset("eval-noexp.json");
+
+    // No case carries an expected answer, so there is nothing to match: the
+    // report says so instead of claiming every answer matched.
+    let (code, stdout, stderr) = run_rone(&[
+        "--config",
+        config.to_str().unwrap(),
+        "eval",
+        "--preset",
+        "triage",
+        "--file",
+        dataset.to_str().unwrap(),
+        "--base-url",
+        &url,
+        "--model",
+        "mock",
+    ]);
+
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.contains("no expected answers"), "stdout: {stdout}");
+    assert!(
+        !stdout.contains("all answers match"),
+        "nothing matched, so the report must not claim a match: {stdout}"
+    );
+    drop(server);
+}
+
+#[test]
+fn eval_min_accuracy_with_no_expected_answers_exits_5() {
+    let (url, server) = start_mock_server();
+    let config = empty_config();
+    let dataset = no_expected_dataset("eval-noexp-min.json");
+
+    // The accuracy gate cannot be met when no case carries an expected answer:
+    // exit 5 with a dedicated message, and the report is still printed.
+    let (code, stdout, stderr) = run_rone(&[
+        "--config",
+        config.to_str().unwrap(),
+        "eval",
+        "--preset",
+        "triage",
+        "--file",
+        dataset.to_str().unwrap(),
+        "--base-url",
+        &url,
+        "--model",
+        "mock",
+        "--min-accuracy",
+        "0.6",
+    ]);
+
+    assert_eq!(code, 5, "stderr: {stderr}");
+    assert!(
+        stderr.contains("no expected answers: the accuracy gate cannot be met"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("no expected answers"),
+        "the report is still printed: {stdout}"
+    );
+    drop(server);
+}
+
+#[test]
+fn eval_comparison_with_no_expected_answers_shows_na_in_summary() {
+    let (url, server) = start_mock_server();
+    let config = comparison_config(&url, "eval-noexp-cmp.toml");
+    let dataset = no_expected_dataset("eval-noexp-cmp-ds.json");
+
+    // Both profiles run the same dataset, which carries no expected answer, so
+    // neither can be measured: the summary shows n/a for each.
+    let (text, json) = run_eval_comparison(&config, &dataset, "a,b");
+
+    assert_eq!(text.0, 0, "stderr: {}", text.2);
+    assert!(text.1.contains("  a: n/a"), "stdout: {}", text.1);
+    assert!(text.1.contains("  b: n/a"), "stdout: {}", text.1);
+    assert!(
+        text.1.contains("no expected answers"),
+        "each block says there is nothing to match: {}",
+        text.1
+    );
+
+    // JSON still reports both profiles, each with an overall total of 0.
+    assert_eq!(json.0, 0, "stderr: {}", json.2);
+    let entries: Vec<Value> = serde_json::from_str(&json.1).expect("stdout is a JSON array");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["report"]["overall"]["total"], 0);
+    assert_eq!(entries[1]["report"]["overall"]["total"], 0);
+    drop(server);
 }
