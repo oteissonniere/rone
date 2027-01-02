@@ -15,9 +15,9 @@ use rone::config::{
 use rone::{
     BatchEntry, EvalOutcome, EvalResult, InstallKind, ModelList, build_request, eval_metrics,
     exe_install_kind, format_duration, is_up_to_date, list_presets, load_eval_cases,
-    load_preset_list, parse_eval_cases, parse_vars, preset_dirs, read_state, read_states,
-    render_answers, render_batch, render_comparison, render_eval_comparison, render_eval_report,
-    render_latency, render_models, render_presets, validate,
+    load_preset_list, mask_url_credentials, parse_eval_cases, parse_vars, preset_dirs, read_state,
+    read_states, render_answers, render_batch, render_comparison, render_eval_comparison,
+    render_eval_report, render_latency, render_models, render_presets, validate,
 };
 
 use crate::client::{
@@ -377,7 +377,10 @@ async fn main() -> Result<()> {
                     if dry_printed {
                         println!();
                     }
-                    println!("POST {}", request_url(&target.base_url));
+                    println!(
+                        "POST {}",
+                        mask_url_credentials(&request_url(&target.base_url))
+                    );
                     println!("{}", serde_json::to_string_pretty(&request)?);
                     dry_printed = true;
                     continue;

@@ -36,6 +36,43 @@ pub mod color;
 pub mod config;
 pub mod mock;
 
+/// Replace the credentials of a URL's authority with `***`, so a `base_url`
+/// like `http://user:password@host/…` can be shown without leaking the
+/// password.
+///
+/// Everything before the **last** `@` of the authority is replaced (so a
+/// password that itself contains `@` is masked too). URLs without
+/// credentials, and strings without a `://` authority, are returned
+/// unchanged. The trailing path, query and fragment are kept.
+///
+/// ```
+/// assert_eq!(rone::mask_url_credentials("http://user:pw@a.example/v1"), "http://***@a.example/v1");
+/// assert_eq!(rone::mask_url_credentials("http://a.example/v1"), "http://a.example/v1");
+/// ```
+pub fn mask_url_credentials(url: &str) -> String {
+    let Some(scheme_pos) = url.find("://") else {
+        return url.to_string();
+    };
+    let authority_start = scheme_pos + 3;
+    // The authority runs up to the first '/', '?' or '#'.
+    let authority_end = url[authority_start..]
+        .find(['/', '?', '#'])
+        .map(|offset| authority_start + offset)
+        .unwrap_or(url.len());
+    let authority = &url[authority_start..authority_end];
+    // Mask everything before the last '@' (a password may contain '@').
+    let Some(at_pos) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    let at_abs = authority_start + at_pos;
+    format!(
+        "{}***{}{}",
+        &url[..authority_start],
+        &url[at_abs..authority_end],
+        &url[authority_end..]
+    )
+}
+
 /// A preset file: `presets/<name>.toml`.
 #[derive(Deserialize, Serialize, Debug, PartialEq)]
 pub struct Preset {
@@ -1525,6 +1562,50 @@ fn paint_accuracy(colors: ColorMode, text: &str, ratio: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_url_credentials_replaces_the_password() {
+        assert_eq!(
+            mask_url_credentials("http://user:secret@a.example/v1"),
+            "http://***@a.example/v1"
+        );
+    }
+
+    #[test]
+    fn mask_url_credentials_keeps_urls_without_credentials() {
+        assert_eq!(
+            mask_url_credentials("http://a.example/v1"),
+            "http://a.example/v1"
+        );
+        assert_eq!(mask_url_credentials("a.example/v1"), "a.example/v1");
+        assert_eq!(mask_url_credentials("not a url"), "not a url");
+    }
+
+    #[test]
+    fn mask_url_credentials_masks_a_password_containing_an_at_sign() {
+        // Only the last '@' separates credentials from the host, so a password
+        // with '@' is masked whole.
+        assert_eq!(
+            mask_url_credentials("http://user:pa@ss@host.example/v1"),
+            "http://***@host.example/v1"
+        );
+    }
+
+    #[test]
+    fn mask_url_credentials_keeps_query_and_fragment() {
+        assert_eq!(
+            mask_url_credentials("http://u:p@host.example/v1?x=1#frag"),
+            "http://***@host.example/v1?x=1#frag"
+        );
+    }
+
+    #[test]
+    fn mask_url_credentials_masks_an_empty_password() {
+        assert_eq!(
+            mask_url_credentials("http://user:@host.example"),
+            "http://***@host.example"
+        );
+    }
 
     fn question(kind: QuestionType, options: Vec<&str>) -> QuestionDef {
         question_with_criteria(kind, options, &[])

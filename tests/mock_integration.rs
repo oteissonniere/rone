@@ -605,6 +605,36 @@ fn ask_dry_run_prints_the_request_without_sending() {
     assert!(!stdout.contains('%'), "stdout: {stdout}");
 }
 
+/// Dry-run prints the target URL with any embedded credentials masked, so a
+/// base URL that carries a password never surfaces it in the printed request.
+#[test]
+fn ask_dry_run_masks_credentials_in_the_printed_url() {
+    let config = empty_config();
+    // No server is started; dry-run sends nothing, so the URL is only printed.
+    let (code, stdout, stderr) = run_rone(&[
+        "--config",
+        config.to_str().unwrap(),
+        "ask",
+        "--preset",
+        "triage",
+        "--text",
+        STATE,
+        "--base-url",
+        "http://user:secret@127.0.0.1:9/v1",
+        "--model",
+        "mock",
+        "--dry-run",
+    ]);
+
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(
+        stdout.starts_with("POST http://***@127.0.0.1:9/v1/systemone\n"),
+        "stdout: {stdout}"
+    );
+    assert!(!stdout.contains("secret"), "stdout: {stdout}");
+    assert!(!stdout.contains("user:"), "stdout: {stdout}");
+}
+
 #[test]
 fn ask_dry_run_comparison_prints_one_block_per_profile() {
     let config = comparison_config("http://127.0.0.1:9/v1", "cmp-config-dry.toml");

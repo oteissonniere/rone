@@ -20,7 +20,8 @@ use serde_json::Value;
 
 use rone::config::Target;
 use rone::{
-    BatchEntry, Preset, below_threshold, build_request, extract_answers, parse_endpoint_response,
+    BatchEntry, Preset, below_threshold, build_request, extract_answers, mask_url_credentials,
+    parse_endpoint_response,
 };
 
 /// The User-Agent for the HTTP requests that need one: GitHub's API rejects
@@ -196,6 +197,9 @@ pub(crate) async fn run_request(
 ) -> Result<RunOutcome> {
     let client = http()?;
     let url = request_url(&target.base_url);
+    // Error messages quote the URL, so it is shown with its credentials
+    // masked; the request itself still uses the real URL.
+    let display_url = mask_url_credentials(&url);
     let started = Instant::now();
     let mut attempt = 0;
     loop {
@@ -225,7 +229,13 @@ pub(crate) async fn run_request(
                     attempt += 1;
                     continue;
                 }
-                return Err(anyhow::Error::new(err).context(format!("failed to reach {url}")));
+                // A reqwest error repeats the request URL in its message. Drop
+                // it so the error quotes only the masked display URL we control;
+                // reqwest already moves URL credentials to an auth header, so the
+                // URL it would print carries none, but keeping a single masked URL
+                // is clearer and stays safe if that ever changes.
+                return Err(anyhow::Error::new(err.without_url())
+                    .context(format!("failed to reach {display_url}")));
             }
         };
         let status = resp.status();
@@ -253,8 +263,10 @@ pub(crate) async fn run_request(
         let body = match resp.text().await {
             Ok(body) => body,
             Err(err) => {
-                return Err(anyhow::Error::new(err)
-                    .context(format!("failed to read the response from {url}")));
+                // Same as above: the error may carry the URL, so strip it and
+                // quote the masked display URL in the context.
+                return Err(anyhow::Error::new(err.without_url())
+                    .context(format!("failed to read the response from {display_url}")));
             }
         };
         // A failure quotes the response body in its error message, and some
@@ -265,12 +277,16 @@ pub(crate) async fn run_request(
         let body = if status.is_success() {
             body
         } else if let Some(key) = target.api_key.as_deref().filter(|key| !key.is_empty()) {
-            body.replace(key, "***")
+            redact_key_in_body(&body, key)
         } else {
             body
         };
-        let response =
-            parse_endpoint_response(&url, status.is_success(), &status.to_string(), &body)?;
+        let response = parse_endpoint_response(
+            &display_url,
+            status.is_success(),
+            &status.to_string(),
+            &body,
+        )?;
         let elapsed = started.elapsed();
         let answers = extract_answers(&response);
         let below = match target.min_confidence {
@@ -283,6 +299,32 @@ pub(crate) async fn run_request(
             below,
         });
     }
+}
+
+/// Replace every spelling of an API key in a response body with `***`, so an
+/// endpoint that echoes the key back cannot leak it into an error message.
+/// Both the raw key and its JSON-escaped spelling are replaced, because a
+/// server may embed the key inside a JSON string and escape `/` as `\/`, `"`
+/// as `\"` and `\` as `\\` (PHP's JSON encoder escapes `/` by default).
+fn redact_key_in_body(body: &str, key: &str) -> String {
+    body.replace(key, "***")
+        .replace(&escape_json_specials(key), "***")
+}
+
+/// The key with the characters JSON escapes inside a string (`\`, `"`, `/`)
+/// written in their escaped form, so an escaped copy of the key can be found
+/// and redacted.
+fn escape_json_specials(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for c in key.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '/' => out.push_str("\\/"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Run one preset on one input: build the request, then [`run_request`] it
@@ -553,6 +595,8 @@ pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(
     if let Some(key) = api_key.filter(|key| !key.is_empty()) {
         request = request.bearer_auth(key);
     }
+    // reqwest moves any URL credentials to an auth header, so the URL it
+    // repeats in an error carries none; the request URL is safe to surface.
     let response = request.send().await?;
     let status = response.status();
     if !status.is_success() {
@@ -573,14 +617,15 @@ mod tests {
     use axum::response::IntoResponse;
     use axum::routing::post;
     use serde_json::{Value, json};
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use rone::config::Target;
     use rone::{Preset, QuestionDef, QuestionType, build_request};
 
     use super::{
-        BatchReport, BatchRun, RunAllOpts, RunOutcome, RunSlot, collect_batch, http, request_url,
-        run_all, run_preset, run_request,
+        BatchReport, BatchRun, RunAllOpts, RunOutcome, RunSlot, collect_batch,
+        escape_json_specials, http, redact_key_in_body, request_url, run_all, run_preset,
+        run_request,
     };
 
     /// A fake `/v1/systemone` endpoint on a random port. Every request is
@@ -734,6 +779,109 @@ mod tests {
         assert!(
             message.contains("***"),
             "the redaction marker is shown, got {message}"
+        );
+    }
+
+    /// The key is redacted in every spelling a server may put in a body: the
+    /// raw key, and its JSON-escaped form (`/` → `\/`, `"` → `\"`, `\` → `\\`).
+    #[test]
+    fn redact_key_in_body_redacts_raw_and_escaped_forms() {
+        let key = "sk/\"\\abc";
+        let escaped = escape_json_specials(key);
+        // The escaped form is what a JSON encoder emits for these characters.
+        assert_eq!(escaped, "sk\\/\\\"\\\\abc");
+        // A body carrying both spellings, as a server that quotes the key back
+        // might.
+        let body = format!("bad key {key} and {escaped}");
+        let redacted = redact_key_in_body(&body, key);
+        assert!(!redacted.contains(key), "the raw key leaks: {redacted}");
+        assert!(
+            !redacted.contains(&escaped),
+            "the escaped key leaks: {redacted}"
+        );
+        assert!(
+            redacted.matches("***").count() >= 2,
+            "both spellings are redacted: {redacted}"
+        );
+    }
+
+    /// A server that quotes the key back with `/` escaped as `\/` — what PHP's
+    /// JSON encoder does by default — is redacted too. serde_json never emits
+    /// `\/`, so the body is sent raw to exercise the escaped spelling.
+    #[tokio::test]
+    async fn run_request_redacts_a_key_escaped_with_a_slash() {
+        let key = "sk/secret";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a raw server");
+        let port = listener.local_addr().expect("local address").port();
+        // The body writes the key's `/` as `\/`.
+        let body = "{\"error\":\"bad key sk\\/secret\"}";
+        let response = format!(
+            "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                // Drain the request so the client is not reset mid-send.
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+        let target = target(&format!("http://127.0.0.1:{port}"), Some(key), None);
+        let request =
+            build_request(&target.model, "state", &preset(), &Default::default()).expect("build");
+        let error = run_request(&target, &request, 0, None)
+            .await
+            .expect_err("the 401 fails the request");
+        let message = format!("{error:#}");
+        assert!(
+            !message.contains("sk/secret"),
+            "the raw key leaks: {message}"
+        );
+        assert!(
+            !message.contains("sk\\/secret"),
+            "the escaped key leaks: {message}"
+        );
+        assert!(
+            message.contains("***"),
+            "the redaction marker is shown, got {message}"
+        );
+    }
+
+    /// A connection failure to a URL with embedded credentials must not leak
+    /// the password: reqwest prints "for url (http://user:password@host)" in
+    /// its errors, so the URL is stripped and the masked host is quoted.
+    #[tokio::test]
+    async fn run_request_masks_url_credentials_in_a_connection_error() {
+        // Bind then drop the listener to get a port nothing listens on.
+        let port = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind a port");
+            listener.local_addr().expect("local address").port()
+        };
+        let target = target(
+            &format!("http://user:secretpw@127.0.0.1:{port}"),
+            None,
+            None,
+        );
+        let request =
+            build_request(&target.model, "state", &preset(), &Default::default()).expect("build");
+        let error = run_request(&target, &request, 0, None)
+            .await
+            .expect_err("nothing listens on that port");
+        let message = format!("{error:#}");
+        assert!(
+            !message.contains("secretpw"),
+            "the password leaks: {message}"
+        );
+        assert!(
+            message.contains("***@127.0.0.1"),
+            "the masked host is shown, got {message}"
         );
     }
 
