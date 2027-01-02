@@ -36,6 +36,41 @@ pub mod color;
 pub mod config;
 pub mod mock;
 
+/// Mask the credentials of a URL with `***`, so a `base_url` like
+/// `http://user:password@host/…` can be shown without leaking the password.
+///
+/// Everything up to the **last** `@` of the whole string is replaced, so a
+/// password that contains `@`, `/`, `#` or `?` — written unencoded, which
+/// makes the URL malformed — is masked too. The scheme (`http://`) is kept so
+/// the masked string still reads like a URL; a string without a `://` is
+/// masked from its start. A string with no `@` is returned unchanged.
+///
+/// This is display-only: a URL whose path happens to contain `@` is
+/// over-masked, which is harmless here.
+///
+/// ```
+/// assert_eq!(rone::mask_url_credentials("http://user:pw@a.example/v1"), "http://***@a.example/v1");
+/// assert_eq!(rone::mask_url_credentials("http://a.example/v1"), "http://a.example/v1");
+/// assert_eq!(rone::mask_url_credentials("http://user:pw/x@host/v1"), "http://***@host/v1");
+/// ```
+pub fn mask_url_credentials(url: &str) -> String {
+    // Mask up to the last '@' of the whole string, so an unencoded '/', '#'
+    // or '?' inside a malformed password does not hide the credentials from
+    // this function (the authority stops at the first '/', but the '@' may be
+    // past it).
+    let Some(at_pos) = url.rfind('@') else {
+        return url.to_string();
+    };
+    // Keep the scheme so the masked string still reads like a URL. When there
+    // is no '://', or the scheme would start after the '@', mask from the
+    // start of the string.
+    let prefix_end = match url.find("://") {
+        Some(pos) if pos + 3 <= at_pos => pos + 3,
+        _ => 0,
+    };
+    format!("{}***{}", &url[..prefix_end], &url[at_pos..])
+}
+
 /// A preset file: `presets/<name>.toml`.
 #[derive(Deserialize, Serialize, Debug, PartialEq)]
 pub struct Preset {
@@ -1525,6 +1560,79 @@ fn paint_accuracy(colors: ColorMode, text: &str, ratio: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_url_credentials_replaces_the_password() {
+        assert_eq!(
+            mask_url_credentials("http://user:secret@a.example/v1"),
+            "http://***@a.example/v1"
+        );
+    }
+
+    #[test]
+    fn mask_url_credentials_keeps_urls_without_credentials() {
+        assert_eq!(
+            mask_url_credentials("http://a.example/v1"),
+            "http://a.example/v1"
+        );
+        assert_eq!(mask_url_credentials("a.example/v1"), "a.example/v1");
+        assert_eq!(mask_url_credentials("not a url"), "not a url");
+    }
+
+    #[test]
+    fn mask_url_credentials_masks_a_password_containing_an_at_sign() {
+        // Only the last '@' separates credentials from the host, so a password
+        // with '@' is masked whole.
+        assert_eq!(
+            mask_url_credentials("http://user:pa@ss@host.example/v1"),
+            "http://***@host.example/v1"
+        );
+    }
+
+    #[test]
+    fn mask_url_credentials_keeps_query_and_fragment() {
+        assert_eq!(
+            mask_url_credentials("http://u:p@host.example/v1?x=1#frag"),
+            "http://***@host.example/v1?x=1#frag"
+        );
+    }
+
+    #[test]
+    fn mask_url_credentials_masks_an_empty_password() {
+        assert_eq!(
+            mask_url_credentials("http://user:@host.example"),
+            "http://***@host.example"
+        );
+    }
+
+    #[test]
+    fn mask_url_credentials_masks_a_malformed_password() {
+        // An unencoded '/', '#' or '?' inside the password makes the URL
+        // malformed, so the authority stops before the '@'. The credentials
+        // still run up to the last '@' of the whole string.
+        assert_eq!(
+            mask_url_credentials("http://user:PW/x@127.0.0.1:1/v1/systemone"),
+            "http://***@127.0.0.1:1/v1/systemone"
+        );
+        assert_eq!(
+            mask_url_credentials("http://user:PW#x@host.example/v1"),
+            "http://***@host.example/v1"
+        );
+        assert_eq!(
+            mask_url_credentials("http://user:PW?x@host.example/v1"),
+            "http://***@host.example/v1"
+        );
+    }
+
+    #[test]
+    fn mask_url_credentials_masks_a_credential_url_without_a_scheme() {
+        // Without '://', everything up to the last '@' is masked from the
+        // start of the string, so the password never surfaces.
+        assert_eq!(
+            mask_url_credentials("user:PW@host.example/v1"),
+            "***@host.example/v1"
+        );
+    }
 
     fn question(kind: QuestionType, options: Vec<&str>) -> QuestionDef {
         question_with_criteria(kind, options, &[])

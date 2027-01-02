@@ -60,8 +60,8 @@ use rone::config::{
 };
 use rone::{
     build_request, find_preset, level_label, list_presets, load_preset_file,
-    load_preset_with_source, parse_preset, preset_dirs, read_state, score_levels, validate,
-    validate_preset_name,
+    load_preset_with_source, mask_url_credentials, parse_preset, preset_dirs, read_state,
+    score_levels, validate, validate_preset_name,
 };
 
 /// What the console currently shows: the active config and preset names.
@@ -263,12 +263,13 @@ async fn origin_guard(State(app): State<AppState>, request: Request, next: Next)
     next.run(request).await
 }
 
-/// The JSON document for one profile. API keys are deliberately excluded:
-/// the console must never surface them.
+/// The JSON document for one profile. API keys are deliberately excluded,
+/// and any credentials embedded in the base URL are masked, so the console
+/// never surfaces secrets.
 fn profile_json(name: &str, profile: &Profile, default_profile: Option<&str>) -> Value {
     json!({
         "name": name,
-        "base_url": profile.base_url,
+        "base_url": mask_url_credentials(&profile.base_url),
         "model": profile.model,
         "min_confidence": profile.min_confidence,
         "timeout": profile.timeout,
@@ -462,6 +463,39 @@ fn valid_profile_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether a URL string carries the mask marker, meaning it is not a real URL
+/// but a masked display value the console echoed back.
+fn looks_masked(url: &str) -> bool {
+    url.contains("***@")
+}
+
+/// Whether `given` is the masked display form of the stored `base_url`
+/// (ignoring a trailing slash), meaning the console echoed the masked URL back
+/// unchanged instead of submitting a new one.
+fn is_masked_echo(given: &str, stored: &str) -> bool {
+    given.trim_end_matches('/') == mask_url_credentials(stored).trim_end_matches('/')
+}
+
+/// Refuse a `base_url` that is a masked display value rather than a real URL.
+/// The console fills the edit form from the masked URL, so re-submitting it
+/// unchanged is the stored profile's own masked form and is accepted (it will
+/// be resolved back to the real URL). Any other masked value — a mask pasted
+/// from elsewhere, or a mask for a profile that does not exist — is rejected so
+/// a mask is never stored. Called before `upsert_profile`.
+fn reject_masked_base_url(config: &Config, body: &ProfileBody) -> Result<(), (StatusCode, String)> {
+    let given = match &body.base_url {
+        Some(url) if looks_masked(url) => url,
+        _ => return Ok(()),
+    };
+    match config.profiles.get(&body.name) {
+        Some(prev) if is_masked_echo(given, &prev.base_url) => Ok(()),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            "base_url looks masked (…@); submit the real URL".to_string(),
+        )),
+    }
+}
+
 /// Insert or replace one profile in a config; `default: true` also makes it
 /// the default profile. Fields omitted from the body keep the existing
 /// profile's values, falling back to the built-in defaults when there is
@@ -477,11 +511,21 @@ fn upsert_profile(config: &mut Config, body: &ProfileBody) -> (Profile, bool) {
     use rone::config::{DEFAULT_BASE_URL, DEFAULT_MODEL};
     let existing = config.profiles.get(&body.name);
     let existing_key = existing.and_then(|p| p.api_key.as_ref().cloned());
+    // Resolve the base_url the console sends. The edit form is filled from the
+    // masked URL, so re-submitting it unchanged must resolve back to the stored
+    // URL and keep the key. A masked value that is not the stored profile's own
+    // masked form is never stored: fall back to the stored URL as a safety net.
+    let given_base_url = body.base_url.clone().map(|given| {
+        if !looks_masked(&given) {
+            return given;
+        }
+        existing.map(|p| p.base_url.clone()).unwrap_or(given)
+    });
     // The base_url changed only when the body gives one that differs from the
     // stored profile's. An omitted base_url, or the same one, changes nothing.
     // A trailing slash is not a difference: "…/v1" and "…/v1/" name the same
     // server, so they must not erase the key.
-    let base_url_changed = match (&body.base_url, existing) {
+    let base_url_changed = match (&given_base_url, existing) {
         (Some(given), Some(prev)) => {
             given.trim_end_matches('/') != prev.base_url.trim_end_matches('/')
         }
@@ -494,9 +538,7 @@ fn upsert_profile(config: &mut Config, body: &ProfileBody) -> (Profile, bool) {
         None => existing_key,
     };
     let profile = Profile {
-        base_url: body
-            .base_url
-            .clone()
+        base_url: given_base_url
             .or_else(|| existing.map(|p| p.base_url.clone()))
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
         model: body
@@ -929,6 +971,7 @@ async fn api_upsert_profile(
     }
     let mut key_erased = false;
     let result = edit_user_config(&app, |config| {
+        reject_masked_base_url(config, &body)?;
         let (_, erased) = upsert_profile(config, &body);
         key_erased = erased;
         Ok(())
@@ -1984,6 +2027,89 @@ mod tests {
         assert_eq!(config.profiles["work"].api_key.as_deref(), Some("env:KEY"));
     }
 
+    /// The edit form is filled from the masked base URL, so re-submitting it
+    /// unchanged (the ✎-then-save-without-changes flow) must resolve back to
+    /// the stored URL and keep the key, not store the mask and not erase it.
+    #[test]
+    fn upsert_profile_resolves_a_masked_echo_and_keeps_the_key() {
+        let mut config = Config::default();
+        let seed: ProfileBody = serde_json::from_str(
+            r#"{"name":"work","base_url":"http://user:secret@a.example/v1","api_key":"env:KEY"}"#,
+        )
+        .unwrap();
+        upsert_profile(&mut config, &seed);
+
+        let echo: ProfileBody =
+            serde_json::from_str(r#"{"name":"work","base_url":"http://***@a.example/v1"}"#)
+                .unwrap();
+        let (profile, erased) = upsert_profile(&mut config, &echo);
+        assert!(!erased);
+        // The stored URL is kept verbatim; the mask is never written.
+        assert_eq!(profile.base_url, "http://user:secret@a.example/v1");
+        assert_eq!(config.profiles["work"].api_key.as_deref(), Some("env:KEY"));
+    }
+
+    /// Changing only the model over a masked-echo base URL keeps the key and
+    /// the stored URL, while the model still updates.
+    #[test]
+    fn upsert_profile_keeps_key_when_only_the_model_changes_over_a_masked_echo() {
+        let mut config = Config::default();
+        let seed: ProfileBody = serde_json::from_str(
+            r#"{"name":"work","base_url":"http://user:secret@a.example/v1","api_key":"env:KEY"}"#,
+        )
+        .unwrap();
+        upsert_profile(&mut config, &seed);
+
+        let echo_model: ProfileBody = serde_json::from_str(
+            r#"{"name":"work","base_url":"http://***@a.example/v1","model":"m-new"}"#,
+        )
+        .unwrap();
+        let (profile, erased) = upsert_profile(&mut config, &echo_model);
+        assert!(!erased);
+        assert_eq!(profile.base_url, "http://user:secret@a.example/v1");
+        assert_eq!(profile.model, "m-new");
+        assert_eq!(config.profiles["work"].api_key.as_deref(), Some("env:KEY"));
+    }
+
+    /// `reject_masked_base_url` accepts a profile's own masked echo and refuses
+    /// any other masked value, so a mask pasted from elsewhere or for a profile
+    /// that does not exist is never stored.
+    #[test]
+    fn reject_masked_base_url_accepts_an_echo_and_refuses_other_masks() {
+        let mut config = Config::default();
+        let seed: ProfileBody = serde_json::from_str(
+            r#"{"name":"work","base_url":"http://user:secret@a.example/v1","api_key":"env:KEY"}"#,
+        )
+        .unwrap();
+        upsert_profile(&mut config, &seed);
+
+        // The stored profile's own masked form is accepted (resolved back later).
+        let echo: ProfileBody =
+            serde_json::from_str(r#"{"name":"work","base_url":"http://***@a.example/v1"}"#)
+                .unwrap();
+        assert!(super::reject_masked_base_url(&config, &echo).is_ok());
+
+        // A mask for a different URL is refused with 400.
+        let other: ProfileBody =
+            serde_json::from_str(r#"{"name":"work","base_url":"http://***@b.example/v1"}"#)
+                .unwrap();
+        let err = super::reject_masked_base_url(&config, &other).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(err.1.contains("masked"), "{}", err.1);
+
+        // A mask for a profile that does not exist is refused too.
+        let ghost: ProfileBody =
+            serde_json::from_str(r#"{"name":"ghost","base_url":"http://***@a.example/v1"}"#)
+                .unwrap();
+        assert!(super::reject_masked_base_url(&config, &ghost).is_err());
+
+        // A real URL (no mask) is always accepted.
+        let real: ProfileBody =
+            serde_json::from_str(r#"{"name":"work","base_url":"http://user:secret@a.example/v1"}"#)
+                .unwrap();
+        assert!(super::reject_masked_base_url(&config, &real).is_ok());
+    }
+
     /// The Test Lab substitutes `{{name}}` placeholders like `--var` does.
     #[tokio::test]
     async fn api_test_substitutes_variables() {
@@ -2081,6 +2207,23 @@ mod tests {
             );
             assert!(p.get("api_key").is_none());
         }
+    }
+
+    /// The base URL is shown with its credentials masked, so /api/state and
+    /// /api/profiles never surface a password embedded in a profile URL.
+    #[test]
+    fn profile_json_masks_base_url_credentials() {
+        let p = super::profile_json(
+            "work",
+            &Profile {
+                base_url: "http://user:secret@a.example/v1".to_string(),
+                api_key: Some("env:KEY".to_string()),
+                ..Profile::default()
+            },
+            Some("work"),
+        );
+        assert_eq!(p["base_url"], "http://***@a.example/v1");
+        assert!(p.get("api_key").is_none());
     }
 
     const TEST_STATE: &str = "I was billed twice for the same invoice.";

@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::color::ColorMode;
+use crate::mask_url_credentials;
 
 /// Built-in default base URL, used when neither a profile nor a flag sets it.
 pub const DEFAULT_BASE_URL: &str = "http://localhost:1234/v1";
@@ -246,7 +247,8 @@ fn api_key_display(api_key: &Option<String>) -> Option<&str> {
 
 /// Render the profiles of a config as a human-friendly listing. The
 /// default profile is marked with `*`; optional fields are only shown when
-/// set.
+/// set. Credentials in a `base_url` are masked, and api_keys are hidden by
+/// [`api_key_display`], so listing never leaks a secret.
 pub fn render_profiles(config: &Config, colors: ColorMode) -> String {
     let mut out = String::new();
     for (name, profile) in &config.profiles {
@@ -258,7 +260,10 @@ pub fn render_profiles(config: &Config, colors: ColorMode) -> String {
         };
         let marker = if is_default { "*" } else { " " };
         out.push_str(&format!("{marker} {name}\n"));
-        out.push_str(&format!("    base_url        {}\n", profile.base_url));
+        out.push_str(&format!(
+            "    base_url        {}\n",
+            mask_url_credentials(&profile.base_url)
+        ));
         out.push_str(&format!("    model           {}\n", profile.model));
         if let Some(min) = profile.min_confidence {
             out.push_str(&format!("    min_confidence  {min}\n"));
@@ -659,6 +664,23 @@ api_key = "sk-literal"
         .join("\n")
             + "\n";
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn render_profiles_masks_base_url_credentials() {
+        let cfg = Config::parse(
+            r#"default_profile = "a"
+
+[profiles.a]
+base_url = "http://user:secret@a.example/v1"
+model = "m-a"
+"#,
+        )
+        .unwrap();
+        let out = render_profiles(&cfg, ColorMode::off());
+        assert!(out.contains("base_url        http://***@a.example/v1"));
+        assert!(!out.contains("secret"));
+        assert!(!out.contains("user:"));
     }
 
     #[test]
