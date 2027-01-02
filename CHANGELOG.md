@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.8.0] - 2027-01-02
+
+This release makes `batch` and `eval` production-grade: `batch` now runs concurrently with retries and keeps going past failures, and `eval` reports metrics, compares profiles and gates on accuracy. Secrets are hardened too — the config file is written owner-only, API keys and URL credentials are never echoed back — and MCP clients get structured tool results.
+
+### Added
+
+- **Concurrent, fault-tolerant `batch`**: `--concurrency N` runs up to N requests at once, `--retries N` re-attempts retryable failures (connection errors, `429` and `5xx`, honouring `Retry-After`; a client error such as `400` is never retried), and `--continue-on-error` keeps going past a failed input and reports it as an error block instead of stopping the run. The MCP `batch` tool accepts the same options.
+- **Eval metrics**: `rone eval` now reports the confusion matrix of `choice` questions, the mean distance for `score` questions, and accuracy per confidence bucket (calibration, so you can pick `min_confidence` from numbers), alongside the per-question accuracy and the list of misses.
+- **Eval profile comparison and gate**: `--profile a,b` runs the same dataset against several profiles (one report block each, then a `summary:` line with each accuracy), and `--min-accuracy RATIO` exits `5` when a profile's accuracy falls below the ratio, so CI can fail when a preset or a model regresses.
+- **MCP structured tool results**: on protocol `2025-06-18`, the `ask` and `batch` tools return an `outputSchema` with matching `structuredContent` (including a per-entry `below_threshold` flag in `batch`) next to the text blocks, so typed clients can consume results without parsing text. Older protocol versions keep the text-only output.
+- **Owner-only config file**: `rone.toml` is written with `0600` permissions on Unix, and the console's profile form steers toward `api_key = "env:VAR"` so the key stays out of the file.
+
+### Changed
+
+- **`batch` exit codes**: without `--continue-on-error` the first failure stops the run and exits `1` (the answers already obtained are still printed); with `--continue-on-error` the run completes and exits `4` when any input failed, taking precedence over the `3` of a low confidence.
+- **`eval` exit codes**: a failed case or profile exits `1`; `--min-accuracy` not met — or a dataset carrying no expected answers at all — exits `5`.
+- The console's JavaScript is embedded from `src/console/` and linted with Biome in CI, so a console syntax error can no longer ship.
+
+### Security
+
+- The API key an inference endpoint echoes back in an error is redacted (`***`) in the CLI, the MCP tools and the console, covering raw, JSON-escaped (`\/`, `\"`) and unicode-escape (`\u002F`) forms.
+- URL credentials (`user:password@`) are masked everywhere `base_url` is shown or reported — connection errors, `list-profiles`, `/api/state`, `/api/profiles` and `ask --dry-run` — including malformed or scheme-less URLs.
+- A profile's stored `api_key` is erased when its `base_url` moves to a different server, and the console says so; the console's "default" button no longer erases the key.
+- A malformed `env:VAR` reference is rejected without echoing the secret.
+
 ## [0.7.1] - 2026-12-24
 
 Patch release: a console error introduced in 0.7.0 could quote a line of the user config file, possibly an API key. It now reports the line number only.
